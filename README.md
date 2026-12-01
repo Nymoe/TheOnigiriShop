@@ -4,23 +4,25 @@ This application brings together inventory, recipes, customer orders, purchasing
 
 ## Quick Start
 
-1. **Launch on Windows.** Extract the project to a writable folder and double-click **`START_HERE.bat`**. It launches the bundled **`TheOnigiriShop.exe`** without requiring Python. On first launch, choose **Yes** in the Windows dialog to create the database in this copy of the project. If you open the executable directly, it can reuse a database selected on an earlier launch. See [Windows executable and desktop shortcut](#windows-executable-and-desktop-shortcut) for database selection options.
+1. **Launch on Windows.** Install Python 3.10 or later with Tcl/Tk support, then extract the project to a writable folder and double-click **`START_HERE.bat`**. The source-only download opens the desktop app through Python. On first launch, choose **Yes** in the Windows dialog to create this copy's database. To see forecast graphs during the demo, run `py -3 -m pip install matplotlib` before launching.
 2. **Create the first account.** On a fresh database, choose **Set up Owner account**, create your own username and password, and sign in. The application starts with an empty database and has no default Owner credentials.
 3. **Load the demonstration data.** While signed in as Owner, open **Demo & backups**, choose **Run Load complete demo**, confirm the import, and enter your Owner password. The demo adds fictional records and accounts for the main workflows. The [sample account list](#optional-fictional-customerstaff-logins-21--7) gives the usernames if you want to try the Employee or Customer view.
+
+For a Windows computer without Python, [build the standalone executable](#build-the-windows-executable) on a Windows computer with Python first. The executable includes Python, Tkinter/Tcl/Tk, and Matplotlib.
 
 ### Run from Python source
 
 From the project folder, run this command on Windows:
 
 ```bat
-py Source/desktop_app.py
+py -3 Source/desktop_app.py
 ```
 
-On macOS or Linux, run `python3 Source/desktop_app.py`. The desktop app needs Python 3.10 or later, Tkinter, and a graphical desktop session. Use `py -m tkinter` on Windows or `python3 -m tkinter` on macOS or Linux to check that Tkinter is available. For forecast graphs, install Matplotlib in the same Python environment using `py -m pip install matplotlib` or `python3 -m pip install matplotlib`. Numerical forecasts are available without Matplotlib. See the [command-line interface](#command-line-interface) for terminal-based use.
+On macOS or Linux, run `python3 Source/desktop_app.py`. The desktop app needs Python 3.10 or later, Tkinter, and a graphical desktop session. Use `py -3 -m tkinter` on Windows or `python3 -m tkinter` on macOS or Linux to check that Tkinter is available. For forecast graphs, install Matplotlib in the same Python environment using `py -3 -m pip install matplotlib` or `python3 -m pip install matplotlib`. Numerical forecasts are available without Matplotlib. See the [command-line interface](#command-line-interface) for terminal-based use.
 
 ### Local files and directories
 
-Git excludes `Data/`, `Build/`, and `Backups/` from the submission. Source launches use `Data/btm495.db` in the project folder, regardless of the terminal's working directory. The Windows launcher uses the same location and asks before creating a missing database. Database initialization creates `Data/` and `btm495.db` as needed. The application keeps that database on subsequent launches. The first backup operation creates `Backups/` for the project database. The build command creates `Build/` for its intermediate files. Ordinary startup does not require `Build/` or `Backups/`.
+The source-only submission excludes `TheOnigiriShop.exe`, `Data/`, `Build/`, and `Backups/`. Source launches use `Data/btm495.db` in the project folder, regardless of the terminal's working directory. `START_HERE.bat` uses the same location and asks before creating a missing database. It uses a locally built executable when one is present and runs the Python desktop launcher otherwise. Database initialization creates `Data/` and `btm495.db` as needed. The application keeps that database on subsequent launches. The first backup operation creates `Backups/` for the project database. The build command creates `Build/` for its intermediate files. Ordinary startup does not require `Build/` or `Backups/`.
 
 Keep your local database and backups when updating the application. See [Sample data, backups, resets and restore](#8-sample-data-backups-resets-and-restore) before replacing an active database.
 
@@ -188,12 +190,12 @@ boundary. No existing User, Customer or Employee IDs are renumbered.
 
 ### Windows executable and desktop shortcut
 
-`TheOnigiriShop.exe` is a standalone 64-bit Windows desktop application. It includes
+The optional local build, `TheOnigiriShop.exe`, is a standalone 64-bit Windows desktop application. It includes
 Python, Tkinter, Matplotlib with the TkAgg graph backend, and the application icon.
 The destination computer does not need Python. Restaurant databases and backups
 are never bundled in the executable.
 
-**Optional desktop shortcut:** run `Tools/CREATE_DESKTOP_SHORTCUT.bat`. When `Data/btm495.db` exists, the shortcut uses that exact file in place,
+**Optional desktop shortcut:** after building the executable, run `Tools/CREATE_DESKTOP_SHORTCUT.bat`. When `Data/btm495.db` exists, the shortcut uses that exact file in place,
 with backups in the main application folder's `Backups/`. The CLI and shortcut therefore share the same data. Shortcut creation does
 not open the business application or migrate the database. An unrelated desktop
 shortcut with the same name is not overwritten; a numbered shortcut is created instead.
@@ -239,20 +241,22 @@ Keep the database, its backups and the settings file. If moving the
 executable, recreate the shortcut. First startup may take a few seconds while the
 single-file executable extracts its bundled runtime.
 
-To rebuild on Windows, install the build tools into your Python environment:
+#### Build the Windows executable
+
+Build the executable if you want to run or demonstrate the desktop app on another Windows computer without installing Python or its dependencies there. On the build computer, use 64-bit Windows Python with Tcl/Tk support (`py -3 -m tkinter` opens a test window). Install PyInstaller and Matplotlib in the same Python environment.
 
 ```bat
-py -m pip install pyinstaller matplotlib
+py -3 -m pip install pyinstaller matplotlib
 ```
 
 Run `Tools/BUILD_WINDOWS_EXE.bat`, or from the main application folder:
 
 ```bat
-py -B -m PyInstaller --noconfirm --distpath . --workpath Build Tools/TheOnigiriShop.spec
+py -3 -B -m PyInstaller --noconfirm --distpath . --workpath Build Tools/TheOnigiriShop.spec
 ```
 
 The spec includes only explicit application resources and uses TkAgg for graphs.
-The executable is written directly to the main folder, with intermediate files
+Run `START_HERE.bat` after building to launch the executable with the project database. The build writes the executable directly to the main folder, with intermediate files
 in `Build/`; no `dist/` folder is needed. Build output never includes restaurant
 databases or backups. Build tools are required
 only for building; they are not additional source-app runtime requirements.
@@ -262,10 +266,6 @@ only for building; they are not additional source-app runtime requirements.
 ## Command-line interface
 
 ### 1. Requirements
-
-The bundled Windows executable includes Python and Matplotlib; no separate installation
-is needed. See [Windows executable and desktop shortcut](#windows-executable-and-desktop-shortcut).
-The requirements below apply when running from source.
 
 - **Python 3.10 or later**, installed on your computer.
 - Windows, macOS or Linux. The supplied `Tools/Advanced/START_CLI.bat` launcher works **on Windows only**; other systems can run the Python command below.
@@ -341,7 +341,6 @@ python3 Source/inventory_cli.py
 ```text
 TheOnigiriShop-main/
     START_HERE.bat             Windows desktop launcher
-    TheOnigiriShop.exe          Windows application
     README.md                  Setup and usage
     .gitignore                 Local and generated files excluded from Git
     Source/                    All Python application modules
@@ -368,10 +367,10 @@ TheOnigiriShop-main/
 | `Source/application_paths.py`, `Source/windows_launcher.py`, `Tools/CREATE_DESKTOP_SHORTCUT.bat` | Shared paths, executable startup, database selection and shortcut creation |
 | `Tools/TheOnigiriShop.spec`, `Source/build_safety.py`, `Tools/BUILD_WINDOWS_EXE.bat` | Executable build configuration and protection against replacing a running build |
 | `Test Cases/`, `Tools/RUN_TESTS.bat` | Automated tests and Windows test runner |
-| `TheOnigiriShop.exe` | Built Windows application, directly in the main folder |
+| `TheOnigiriShop.exe` | Optional local Windows build in the main folder, excluded from Git |
 | `Data/`, `Backups/` | Persistent restaurant databases and backups: preserve these when updating |
 
-Source distributions exclude live databases, backups and generated build caches.
+Source distributions exclude the generated executable, live databases, backups and build caches.
 On an existing installation, preserve all database files (including any personal
 copies) and the backups folder when updating the application.
 
