@@ -39,19 +39,19 @@ class FinancialIntegrationTests(unittest.TestCase):
     def test_completed_order_posts_one_sale_and_pending_does_not(self):
         order_id = self.inv.create_customer_order({self.recipe: 2}, self.employee)
         self.assertEqual(self._entries('Order'), [])
-        result = self.inv.complete_customer_order(order_id, self.employee)
+        result = self.inv.completeOrder(order_id, self.employee)
         self.assertIsNotNone(result['accounting_transaction_id'])
         self.assertEqual([(r['amount'], r['sourceID'], r['transactionType'])
                           for r in self._entries('Order')], [(20, order_id, 'Sale')])
         with self.assertRaises(InventoryError):
-            self.inv.complete_customer_order(order_id, self.employee)
+            self.inv.completeOrder(order_id, self.employee)
         self.assertEqual(len(self._entries('Order')), 1)
         self.assertEqual(self.ledger.sync_completed_orders(), 0)
 
     def test_failed_completion_does_not_post_sale_or_deduct_stock(self):
         order = self.inv.create_customer_order({self.recipe: 60}, self.employee)
         with self.assertRaises(InsufficientStockError):
-            self.inv.complete_customer_order(order, self.employee)
+            self.inv.completeOrder(order, self.employee)
         self.assertEqual(self._entries('Order'), [])
         self.assertEqual(self.inv.order_details(order)['status'], 'Pending')
 
@@ -68,7 +68,7 @@ class FinancialIntegrationTests(unittest.TestCase):
         self.assertEqual(sale['amount'], 5.0)
         self.assertEqual(len(self._entries('Order')), 2)
         later_order = self.inv.create_customer_order({self.recipe: 1}, self.employee)
-        original = self.inv.complete_customer_order(later_order, self.employee)
+        original = self.inv.completeOrder(later_order, self.employee)
         self.loyalty.process_eligible_purchase(self.employee, cid, later_order,
                                                reward_id=reward)
         new_row = next(r for r in self._entries('Order') if r['sourceID'] == later_order)
@@ -90,7 +90,7 @@ class FinancialIntegrationTests(unittest.TestCase):
 
     def test_delivery_posts_only_known_invoice_value_and_rolls_back_invalid(self):
         supplier = self.inv.add_supplier('Rice supplier')
-        po = self.inv.create_purchase_order({self.rice: 100})
+        po = self.inv.create_purchase_order({self.rice: 100}, user_id=self.owner)
         self.assertEqual(self._entries('Purchase'), [])
         self.assertIsNone(self.inv.receive_delivery({self.rice: 20}, self.employee, supplier, po))
         self.assertEqual(self._entries('Delivery'), [])
@@ -108,9 +108,9 @@ class FinancialIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self._entries('Delivery')), 1)
 
     def test_valued_stock_adjustment_posts_separately_from_quantity_movements(self):
-        self.inv.adjust_stock(self.rice, 'remove', 10, self.owner, 'Spoiled')
+        self.inv.updateQuantity(self.rice, 'remove', 10, self.owner, 'Spoiled')
         self.assertEqual(self._entries('Adjustment'), [])
-        self.inv.adjust_stock(self.rice, 'remove', 5, self.owner, 'Write-off',
+        self.inv.updateQuantity(self.rice, 'remove', 5, self.owner, 'Write-off',
                               accounting_amount=7.25)
         valued = self._entries('Adjustment')
         self.assertEqual([(r['transactionType'], r['amount']) for r in valued],
@@ -126,14 +126,14 @@ class FinancialIntegrationTests(unittest.TestCase):
         payroll = pay.open_payroll(self.owner, '2026-10-30')
         pay.enter_hours(self.owner, payroll, eid, 40)
         pay.calculate(self.owner, payroll)
-        pay.approve(self.owner, payroll)
+        pay.approvePayroll(self.owner, payroll)
         posting = pay.record_expense(self.owner, payroll)
         self.assertEqual([(r['transactionID'], r['sourceID']) for r in self._entries('Payroll')],
                          [(posting, payroll)])
         with self.assertRaises(PayrollError):
             pay.record_expense(self.owner, payroll)
         order = self.inv.create_customer_order({self.recipe: 1}, self.owner)
-        self.inv.complete_customer_order(order, self.owner)
+        self.inv.completeOrder(order, self.owner)
         dashboard = self.ledger.dashboard()
         self.assertEqual({r['sourceType'] for r in dashboard['transactions']}, {'Order', 'Payroll'})
         with self.assertRaisesRegex(AccountingError, 'belongs to'):
@@ -217,7 +217,7 @@ class NewAccountingSchemaTests(unittest.TestCase):
             payroll = pay.open_payroll(owner, '2026-10-30')
             pay.enter_hours(owner, payroll, employee_id, 40)
             pay.calculate(owner, payroll)
-            pay.approve(owner, payroll)
+            pay.approvePayroll(owner, payroll)
             transaction_id = pay.record_expense(owner, payroll)
             with closing(connect(path)) as db, db:
                 record = db.execute('SELECT transactionType,transactionDate,sourceType,sourceID '

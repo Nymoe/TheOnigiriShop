@@ -53,7 +53,16 @@ class DesktopIntegrationTests(unittest.TestCase):
         return self.app.loyalty.customer_id_for_user(self.customer)
 
     def checkout(self, oid, reward=''):
-        with patch.object(self.app, 'ask', side_effect=[{'id': str(oid)}, {'reward': str(reward)}]):
+        def choose(title, fields, *_args, **_kwargs):
+            if title == 'Complete pending order':
+                return {'id': str(oid)}
+            if title == 'Loyalty checkout':
+                default, options = fields[0][2], fields[0][4]
+                return {'reward': next(label for label in options if label.startswith(f'{reward}:'))
+                        if reward else default}
+            self.assertEqual(title, 'Confirm payment')
+            return {'method': 'Cash'}
+        with patch.object(self.app, 'ask', side_effect=choose):
             self.app.complete_order()
 
     def test_source_database_path_matches_cli_from_another_directory(self):
@@ -147,7 +156,7 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.entries('Adjustment')), 1)
 
     def test_partial_deliveries_post_known_invoice_and_reject_overreceipt(self):
-        po = self.app.svc.create_purchase_order({self.rice: 20})
+        po = self.app.svc.create_purchase_order({self.rice: 20}, user_id=self.owner)
         self.assertEqual(self.stock(), 1000)
         data = dict(id=str(self.rice), qty='5', supplier='', order=str(po), amount='', reference='')
         with patch.object(self.app, 'ask', return_value=data):
@@ -186,6 +195,88 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(self.app.svc.customer_orders(), [])
         self.assertTrue(self.showerror.called)
 
+    def test_new_order_selects_customer_id_and_shows_pending_after_deletion(self):
+        cid = self.customer_id()
+        self.assertNotEqual(cid, self.customer)
+        older = self.app.svc.create_customer_order({self.recipe: 1}, self.owner)
+        deleted = self.app.svc.create_customer_order({self.recipe: 1}, self.owner)
+        self.app.svc.delete_customer_order(deleted, self.owner)
+        self.app.show_page('Orders')
+        stamp = '2026-11-30T20:05:29-05:00'
+
+        def choose_customer(_title, fields, *_args, **_kwargs):
+            self.assertEqual(fields[0][3], 'choice')
+            choice = next(label for label in fields[0][4] if label.startswith(f'{cid}:'))
+            self.assertIn(f'User ID {self.customer}', choice)
+            return {'cid': choice}
+
+        self.askyesno.return_value = False
+        with patch('desktop_app.OrderComposer') as cart, \
+             patch.object(self.app, 'ask', side_effect=choose_customer), \
+             patch('inventory_service._today', return_value=stamp):
+            cart.return_value.result = {self.recipe: 1}
+            self.app.new_order()
+        rows = list(self.app.data_tree.records.values())
+        self.assertEqual(len(rows), 2)
+        order = rows[0]
+        self.assertGreater(order['orderID'], deleted)
+        self.assertEqual(rows[1]['orderID'], older)
+        self.assertEqual((order['status'], order['customerID'], order['orderDate']), ('Pending', cid, stamp))
+        self.assertEqual(self.app.selected_id(), str(order['orderID']))
+        displayed = self.app.data_tree.item(self.app.data_tree.selection()[0], 'values')
+        self.assertIn('20:05:29 EST', displayed[1])
+        self.assertEqual(self.stock(), 1000)
+        self.assertEqual(self.entries('Order'), [])
+        self.assertEqual(self.app.loyalty.transaction_history(cid), [])
+
+    def test_new_order_can_checkout_the_saved_customer_with_one_net_sale(self):
+        cid = self.customer_id()
+        earning = self.app.svc.create_customer_order({self.recipe: 2}, self.owner, cid)
+        self.app.loyalty.complete_order_with_loyalty(self.owner, cid, earning)
+        reward = self.app.loyalty.create_reward(self.owner, 'Five off', 10, 5)
+        unaffordable = self.app.loyalty.create_reward(self.owner, 'Too many points', 99999, 1)
+        too_large = self.app.loyalty.create_reward(self.owner, 'Discount exceeds total', 1, 12)
+        inactive = self.app.loyalty.create_reward(self.owner, 'Inactive reward', 1, 1)
+        self.app.loyalty.set_reward_active(self.owner, inactive, False)
+        self.app.show_page('Orders')
+        prompts = []
+
+        def dialog(title, fields, *_args, **_kwargs):
+            prompts.append(title)
+            if title == 'Customer (optional)':
+                return {'cid': next(label for label in fields[0][4] if label.startswith(f'{cid}:'))}
+            if title == 'Loyalty checkout':
+                pending = self.app.svc.customer_orders()[0]
+                self.assertEqual((pending['customerID'], pending['status']), (cid, 'Pending'))
+                self.assertEqual(fields[0][2:4], ('Earn points only', 'choice'))
+                options = fields[0][4]
+                self.assertEqual(options[0], 'Earn points only')
+                for excluded in (unaffordable, inactive):
+                    self.assertFalse(any(label.startswith(f'{excluded}:') for label in options))
+                larger_cart = next(label for label in options if label.startswith(f'{too_large}:'))
+                self.assertIn('minimum order $12.00', larger_cart)
+                if prompts.count('Loyalty checkout')==1:
+                    return {'reward': larger_cart}
+                choice = next(label for label in options if label.startswith(f'{reward}:'))
+                self.assertIn('10 pts ($5.00 off)', choice)
+                return {'reward': choice}
+            self.assertEqual(title, 'Confirm payment')
+            return {'method': 'Cash'}
+
+        with patch('desktop_app.OrderComposer') as cart, patch.object(self.app, 'ask', side_effect=dialog):
+            cart.return_value.result = {self.recipe: 1}
+            self.app.new_order()
+        self.assertEqual(prompts, ['Customer (optional)', 'Loyalty checkout', 'Loyalty checkout', 'Confirm payment'])
+        self.assertIn('$12.00', self.showinfo.call_args.args[1])
+        row = self.app.svc.customer_orders()[0]
+        order = self.app.svc.order_details(row['orderID'])
+        self.assertEqual((order['status'], order['customerID'], order['paymentAmount']), ('Completed', cid, 5))
+        self.assertEqual([entry['amount'] for entry in self.entries('Order') if entry['sourceID'] == row['orderID']], [5])
+        self.assertEqual(self.stock(), 970)
+        self.assertEqual(self.app.loyalty.retrieve_customer_account(cid)['pointsBalance'], 240)
+        self.assertEqual(len(self.app.loyalty.transaction_history(cid)), 2)
+        self.assertFalse(self.showerror.called)
+
     def test_checkout_discount_is_atomic_and_duplicate_completion_is_blocked(self):
         cid = self.customer_id()
         earning = self.app.svc.create_customer_order({self.recipe: 2}, self.owner, cid)
@@ -215,7 +306,7 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertEqual(self.app.svc.order_details(oid)['status'], 'Pending')
         self.assertEqual(self.stock(), 1000)
         oid = self.app.svc.create_customer_order({self.recipe: 1}, self.owner, cid)
-        with patch('loyalty_service.post_source_transaction', side_effect=sqlite3.IntegrityError('Posting failed')):
+        with patch('loyalty_service.postTransaction', side_effect=sqlite3.IntegrityError('Posting failed')):
             self.checkout(oid)
         self.assertEqual(self.app.svc.order_details(oid)['status'], 'Pending')
         self.assertEqual(self.stock(), 1000)
@@ -242,7 +333,7 @@ class DesktopIntegrationTests(unittest.TestCase):
     def test_completed_order_loyalty_receipt_survives_refresh(self):
         cid = self.customer_id()
         oid = self.app.svc.create_customer_order({self.recipe: 1}, self.owner, cid)
-        self.app.svc.complete_customer_order(oid, self.owner)
+        self.app.svc.completeOrder(oid, self.owner)
         with patch.object(self.app, 'ask', return_value=dict(cid=str(self.customer), order=str(oid), reward='', eligible='')):
             self.app.record_loyalty()
         self.assertEqual(len(self.entries('Order')), 1)
@@ -277,7 +368,7 @@ class DesktopIntegrationTests(unittest.TestCase):
             self.app.edit_user_admin()
         self.assertEqual(self.app.users.get_account(self.owner, self.customer)['username'], 'renamed')
         self.assertIsNone(self.app.users.get_account(self.owner, self.customer)['email'])
-        self.app.feedback.submit_feedback(self.customer, 'Keep my feedback', 5)
+        self.app.feedback.submitFeedback(self.customer, 'Keep my feedback', 5)
         with patch.object(self.app, 'ask', return_value={'id': str(self.customer)}):
             self.app.delete_user_admin()
         self.assertEqual(len(self.app.feedback.view_feedback(self.owner)), 1)
@@ -300,7 +391,7 @@ class DesktopIntegrationTests(unittest.TestCase):
         ids = []
         for _ in range(2):
             oid = self.app.svc.create_customer_order({self.recipe: 1}, self.owner)
-            self.app.svc.complete_customer_order(oid, self.owner)
+            self.app.svc.completeOrder(oid, self.owner)
             ids.append(oid)
         with transaction(self.path) as db:
             db.execute("DELETE FROM AccountingTransaction WHERE sourceType='Order'")
@@ -321,9 +412,9 @@ class DesktopIntegrationTests(unittest.TestCase):
             with patch('inventory_service._today', return_value=day+'T12:00:00'), \
                  patch('inventory_service._date_today', return_value=day):
                 oid = self.app.svc.create_customer_order({self.recipe: 1}, self.owner)
-                self.app.svc.complete_customer_order(oid, self.owner)
+                self.app.svc.completeOrder(oid, self.owner)
         before = self.path.read_bytes()
-        with patch.object(self.app,'show_trend_chart',wraps=self.app.show_trend_chart) as graph:
+        with patch.object(self.app,'display_graph',wraps=self.app.display_graph) as graph:
             self.app.trend_show('Sales')
             self.app.trend_show('Financial')
             with patch.object(self.app, 'ask', return_value={'ingredient': f'{self.rice}: Rice'}):
@@ -338,7 +429,7 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.assertTrue(any('Numerical forecast' in text for text in labels))
 
     def test_missing_history_explains_prerequisite_without_opening_graph(self):
-        with patch('desktop_app.plot_prediction_chart') as graph:
+        with patch('desktop_app.display_graph') as graph:
             self.app.trend_show('Sales')
         graph.assert_not_called()
         self.assertIn('three distinct dates', self.showinfo.call_args.args[1])

@@ -26,7 +26,7 @@ class InventoryTests(unittest.TestCase):
         return next(x for x in self.s.inventory() if x["ingredientID"] == item_id)["quantityOnHand"]
 
     def test_persistence_between_instances(self):
-        self.s.adjust_stock(self.rice, "remove", 100, self.user_id)
+        self.s.updateQuantity(self.rice, "remove", 100, self.user_id)
         other = InventoryService(self.db_path)
         self.assertFalse(other.created_database)
         self.assertEqual(self.stock(self.rice), 900)
@@ -43,17 +43,17 @@ class InventoryTests(unittest.TestCase):
 
     def test_complete_deducts_correct_amount_and_cannot_repeat(self):
         oid = self.s.create_customer_order({self.onigiri: 2}, self.user_id)
-        self.s.complete_customer_order(oid, self.user_id)
+        self.s.completeOrder(oid, self.user_id)
         self.assertEqual(self.stock(self.rice), 760)
         self.assertEqual(self.stock(self.nori), 4)
         with self.assertRaises(InventoryError):
-            self.s.complete_customer_order(oid, self.user_id)
+            self.s.completeOrder(oid, self.user_id)
         self.assertEqual(self.stock(self.rice), 760)
 
     def test_insufficient_stock_leaves_entire_order_pending(self):
         oid = self.s.create_customer_order({self.onigiri: 8}, self.user_id)
         with self.assertRaises(InsufficientStockError) as cm:
-            self.s.complete_customer_order(oid, self.user_id)
+            self.s.completeOrder(oid, self.user_id)
         self.assertIn("Nori", str(cm.exception))
         self.assertEqual(self.stock(self.rice), 1000)
         self.assertEqual(self.stock(self.nori), 6)
@@ -62,15 +62,15 @@ class InventoryTests(unittest.TestCase):
 
     def test_invalid_manual_remove_no_negative_stock(self):
         with self.assertRaises(InsufficientStockError):
-            self.s.adjust_stock(self.nori, "remove", 15, self.user_id)
+            self.s.updateQuantity(self.nori, "remove", 15, self.user_id)
         with self.assertRaises(InventoryError):
-            self.s.adjust_stock(self.nori, "remove", -1, self.user_id)
+            self.s.updateQuantity(self.nori, "remove", -1, self.user_id)
         self.assertEqual(self.stock(self.nori), 6)
 
     def test_one_alert_while_low_and_closes_after_receipt(self):
-        self.s.adjust_stock(self.nori, "remove", 3, self.user_id)
+        self.s.updateQuantity(self.nori, "remove", 3, self.user_id)
         self.assertEqual(len(self.s.alerts()), 1)
-        self.s.adjust_stock(self.nori, "remove", 1, self.user_id)
+        self.s.updateQuantity(self.nori, "remove", 1, self.user_id)
         self.assertEqual(len(self.s.alerts()), 1)
         alert = self.s.alerts()[0]
         self.s.update_alert(alert["alertID"], "Reviewed")
@@ -80,14 +80,14 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(self.s.alerts(False)[0]["status"], "Closed")
 
     def test_threshold_equality_no_alert(self):
-        self.s.adjust_stock(self.nori, "remove", 2, self.user_id)  # 6 -> 4
+        self.s.updateQuantity(self.nori, "remove", 2, self.user_id)  # 6 -> 4
         self.assertEqual(len(self.s.alerts()), 0)
-        self.s.adjust_stock(self.nori, "remove", 1, self.user_id)
+        self.s.updateQuantity(self.nori, "remove", 1, self.user_id)
         self.assertEqual(len(self.s.alerts()), 1)
 
     def test_purchase_and_partial_delivery(self):
         sup = self.s.add_supplier("Supply House", "contact")
-        po = self.s.create_purchase_order({self.rice: 200, self.nori: 10}, "Replenish stock")
+        po = self.s.create_purchase_order({self.rice: 200, self.nori: 10}, "Replenish stock", user_id=self.user_id)
         self.assertEqual(self.stock(self.rice), 1000)  # ordering alone adds nothing
         self.s.receive_delivery({self.rice: 100}, self.user_id, sup, po)
         self.assertEqual(self.s.purchase_orders()[0]["status"], "Partially Received")
@@ -98,7 +98,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(self.stock(self.nori), 16)
 
     def test_over_receipt_rolls_back_entire_batch(self):
-        po = self.s.create_purchase_order({self.rice: 50, self.nori: 2})
+        po = self.s.create_purchase_order({self.rice: 50, self.nori: 2}, user_id=self.user_id)
         with self.assertRaises(InventoryError):
             self.s.receive_delivery({self.rice: 50, self.nori: 3}, self.user_id,
                                     purchase_order_id=po)
@@ -107,7 +107,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(self.s.purchase_order_lines(po)[0]["receivedQuantity"], 0)
 
     def test_transactions_mirror_to_shared_adjustment(self):
-        self.s.adjust_stock(self.rice, "remove", 30, self.user_id)
+        self.s.updateQuantity(self.rice, "remove", 30, self.user_id)
         db = connect(self.db_path)
         try:
             a = db.execute('SELECT quantityChange FROM InventoryAdjustment ORDER BY adjustmentID DESC LIMIT 1').fetchone()
@@ -131,11 +131,11 @@ class InventoryTests(unittest.TestCase):
         self.s.cancel_customer_order(oid)
         self.assertEqual(self.stock(self.rice), 1000)
         with self.assertRaises(InventoryError):
-            self.s.complete_customer_order(oid, self.user_id)
+            self.s.completeOrder(oid, self.user_id)
 
     def test_stock_audited_after_order_completion(self):
         oid = self.s.create_customer_order({self.onigiri: 1}, self.user_id)
-        self.s.complete_customer_order(oid, self.user_id)
+        self.s.completeOrder(oid, self.user_id)
         events = [x for x in self.s.transactions() if x["customerOrderID"] == oid]
         self.assertEqual(len(events), 2)
         self.assertEqual({x["ingredientName"] for x in events}, {"Rice", "Nori"})
@@ -167,7 +167,7 @@ class InventoryTests(unittest.TestCase):
         finally:
             db.close()
         with self.assertRaises(sqlite3.DatabaseError):
-            self.s.adjust_stock(self.rice, "remove", 25, self.user_id)
+            self.s.updateQuantity(self.rice, "remove", 25, self.user_id)
         self.assertEqual(self.stock(self.rice), before)
         self.assertEqual(len(self.s.transactions()), tx_before)
 
@@ -175,7 +175,7 @@ class InventoryTests(unittest.TestCase):
         other = self.s.add_recipe("Rice snack", 2)
         self.s.set_recipe_ingredient(other, self.rice, 50)
         oid = self.s.create_customer_order({self.onigiri: 2, other: 3}, self.user_id)
-        self.s.complete_customer_order(oid, self.user_id)
+        self.s.completeOrder(oid, self.user_id)
         self.assertEqual(self.stock(self.rice), 610)
         self.assertEqual(self.stock(self.nori), 4)
 
@@ -188,7 +188,7 @@ class InventoryTests(unittest.TestCase):
         finally:
             db.close()
         with self.assertRaisesRegex(InventoryError, "no recipes"):
-            self.s.complete_customer_order(oid, self.user_id)
+            self.s.completeOrder(oid, self.user_id)
 
 
 if __name__ == "__main__":

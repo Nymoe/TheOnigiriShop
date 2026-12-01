@@ -1,6 +1,7 @@
 """Executable data selection and shortcuts never replace restaurant records."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -88,6 +89,68 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(main(['--database', str(self.path)]), 0)
         app.assert_called_once_with(self.path.resolve())
         save.assert_not_called()
+
+    def test_new_project_database_can_leave_remembered_path_unchanged(self):
+        target = self.folder / 'btm495.db'
+        remember_database(self.path, self.config)
+        settings_before = self.config.read_bytes()
+        database_before = self.path.read_bytes()
+
+        with patch('desktop_app.OnigiriDesktop') as app, \
+             patch('windows_launcher.settings_path', return_value=self.config):
+            app.side_effect = lambda path: (InventoryService(path), app.return_value)[1]
+            self.assertEqual(main(['--new-database', str(target), '--no-remember']), 0)
+
+        app.assert_called_once_with(target.resolve())
+        self.assertEqual(existing_database(target), target.resolve())
+        self.assertEqual(self.config.read_bytes(), settings_before)
+        self.assertEqual(self.path.read_bytes(), database_before)
+
+    def test_project_launch_creates_only_after_popup_confirmation(self):
+        target = self.folder / 'Copy' / 'Data' / 'btm495.db'
+        remember_database(self.path, self.config)
+        saved_choice = self.config.read_bytes()
+        with patch('windows_launcher.default_database', return_value=target), \
+             patch('windows_launcher.settings_path', return_value=self.config), \
+             patch('tkinter.messagebox.askyesno', return_value=False) as confirm, \
+             patch('desktop_app.OnigiriDesktop') as app:
+            self.assertEqual(main(['--project-database']), 0)
+            confirm.assert_called_once()
+            app.assert_not_called()
+            self.assertFalse(target.parent.exists())
+
+            confirm.reset_mock()
+            confirm.return_value = True
+            def open_app(path):
+                InventoryService(path)
+                return app.return_value
+            app.side_effect = open_app
+            self.assertEqual(main(['--project-database']), 0)
+            confirm.assert_called_once()
+            app.assert_called_once_with(target.resolve())
+            self.assertEqual(existing_database(target), target.resolve())
+
+            confirm.reset_mock()
+            app.reset_mock()
+            self.assertEqual(main(['--project-database']), 0)
+            confirm.assert_not_called()
+            app.assert_called_once_with(target.resolve())
+        self.assertEqual(self.config.read_bytes(), saved_choice)
+
+    @unittest.skipUnless(os.name == 'nt', 'Requires a Windows startup mutex.')
+    def test_duplicate_project_launch_does_not_prompt_again(self):
+        from windows_launcher import project_launch_lock
+
+        with patch('windows_launcher.default_database', return_value=self.path), \
+             patch('tkinter.messagebox.askyesno') as confirm, \
+             patch('desktop_app.OnigiriDesktop') as app:
+            with project_launch_lock() as can_launch:
+                self.assertTrue(can_launch)
+                self.assertEqual(main(['--project-database']), 0)
+            confirm.assert_not_called()
+            app.assert_not_called()
+            with project_launch_lock() as can_launch:
+                self.assertTrue(can_launch)
 
     def test_missing_database_reports_error_without_starting_ui(self):
         with patch('tkinter.messagebox.showerror') as error, patch('desktop_app.OnigiriDesktop') as app:

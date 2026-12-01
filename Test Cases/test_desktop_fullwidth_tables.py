@@ -50,6 +50,8 @@ class FullWidthTableGuiTests(unittest.TestCase):
         self.app.update()
         available=tree.winfo_width()
         actual=sum(tree.column(k,'width') for k in tree['columns'])
+        if 'tree' in tuple(map(str,tree.cget('show'))):
+            actual+=tree.column('#0','width')
         self.assertGreaterEqual(actual, available-9,
                                 f'Table ends before panel edge: {actual} / {available}')
         return actual, available
@@ -76,7 +78,7 @@ class FullWidthTableGuiTests(unittest.TestCase):
         self.assertEqual(len(tree.get_children()),1)
 
     def test_shared_tables_all_fill_right_edge_and_keep_numeric_alignment(self):
-        for page in ('Users','Orders','Inventory','Payroll','Loyalty','Purchase orders'):
+        for page in ('Users','Orders','Inventory','Recipes','Payroll','Loyalty','Purchase orders'):
             with self.subTest(page=page):
                 self.app.show_page(page)
                 tree=self.app.data_tree

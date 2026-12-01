@@ -44,7 +44,7 @@ class IntegratedUserProfileTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM LoyaltyAccount').fetchone()[0], 0)
         for username, name, role, email, phone, dob in DEMO_USERS:
             logged_in = self.svc.login(username, DEMO_PASSWORDS[role])
-            profile = self.profiles.view_profile(logged_in['userID'])
+            profile = self.profiles.viewProfile(logged_in['userID'])
             self.assertEqual((profile.name, profile.email, profile.phone_number,
                               str(profile.date_of_birth)), (name, email, phone, dob))
         self.assertEqual(self.loyalty.enroll_existing_customer(self.sample_id('maya.customer'),
@@ -57,8 +57,8 @@ class IntegratedUserProfileTests(unittest.TestCase):
             self.sample_id('maya.customer')]
         for index, uid in enumerate(identities):
             with self.subTest(uid=uid):
-                before = self.profiles.view_profile(uid)
-                changed = self.profiles.update_profile(uid, {
+                before = self.profiles.viewProfile(uid)
+                changed = self.profiles.updateProfile(uid, {
                     'name': f'Edited Profile {index}',
                     'email': f'edited{index}@example.test',
                     'phoneNumber': '514-555-0199',
@@ -76,20 +76,20 @@ class IntegratedUserProfileTests(unittest.TestCase):
                 self.assertEqual(changed.username, before.username)
                 self.assertEqual(changed.role, before.role)
                 self.assertEqual(changed.profile_id, before.profile_id)
-                self.assertEqual(self.profiles.view_profile(uid), changed)
+                self.assertEqual(self.profiles.viewProfile(uid), changed)
 
     def test_blank_optional_fields_can_be_added_then_cleared(self):
-        before = self.profiles.view_profile(self.new_customer)
+        before = self.profiles.viewProfile(self.new_customer)
         self.assertIsNone(before.email)
         self.assertIsNone(before.phone_number)
         self.assertIsNone(before.date_of_birth)
-        updated = self.profiles.update_profile(self.new_customer, {
+        updated = self.profiles.updateProfile(self.new_customer, {
             'email': 'newly-added@example.test',
             'phoneNumber': '514-555-0200',
             'dateOfBirth': '1995-10-10'
         })
         self.assertEqual(updated.email, 'newly-added@example.test')
-        updated = self.profiles.update_profile(self.new_customer, {
+        updated = self.profiles.updateProfile(self.new_customer, {
             'email': '', 'phoneNumber': '', 'dateOfBirth': ''
         })
         self.assertIsNone(updated.email)
@@ -107,17 +107,17 @@ class IntegratedUserProfileTests(unittest.TestCase):
                                    ('new-customer', 'my-customer-password')]:
             with self.subTest(username=username):
                 user = self.svc.login(username, password)
-                before = self.profiles.view_profile(user['userID'])
+                before = self.profiles.viewProfile(user['userID'])
                 with patch('inventory_cli.confirm', side_effect=[True, False]), \
                      patch('builtins.input', side_effect=['Discarded', 'discard@example.test', '', '']):
                     profile_menu(self.profiles, user)
-                self.assertEqual(self.profiles.view_profile(user['userID']), before)
+                self.assertEqual(self.profiles.viewProfile(user['userID']), before)
                 with patch('inventory_cli.confirm', side_effect=[True, True]), \
                      patch('builtins.input', side_effect=['Changed in Menu',
                                                          'profile-new@example.test',
                                                          '514-555-0187', '1998-01-01']):
                     profile_menu(self.profiles, user)
-                after = self.profiles.view_profile(user['userID'])
+                after = self.profiles.viewProfile(user['userID'])
                 self.assertEqual(after.name, 'Changed in Menu')
                 self.assertEqual(after.email, 'profile-new@example.test')
                 self.assertEqual(after.phone_number, '514-555-0187')
@@ -125,33 +125,33 @@ class IntegratedUserProfileTests(unittest.TestCase):
                 self.assertEqual(user['email'], after.email)
 
     def test_profile_validation_and_rollback_preserve_both_tables(self):
-        original = self.profiles.view_profile(self.new_customer)
+        original = self.profiles.viewProfile(self.new_customer)
         with self.assertRaises(ProfileError):
-            self.profiles.update_profile(self.new_customer, {
+            self.profiles.updateProfile(self.new_customer, {
                 'name': 'Should Not Save', 'email': 'bad email',
                 'phoneNumber': '514-555-0177'
             })
-        self.assertEqual(self.profiles.view_profile(self.new_customer), original)
+        self.assertEqual(self.profiles.viewProfile(self.new_customer), original)
         with closing(connect(self.db_path)) as db, db:
             db.execute('''CREATE TRIGGER prevent_email BEFORE UPDATE OF email ON "User"
                           BEGIN SELECT RAISE(ABORT, 'no email'); END''')
             db.commit()
         with self.assertRaises(sqlite3.DatabaseError):
-            self.profiles.update_profile(self.new_customer, {
+            self.profiles.updateProfile(self.new_customer, {
                 'name': 'Should Not Save', 'email': 'valid@example.test',
             })
-        self.assertEqual(self.profiles.view_profile(self.new_customer), original)
+        self.assertEqual(self.profiles.viewProfile(self.new_customer), original)
 
     def test_import_repeat_after_edited_sample_profile_and_username_is_safe(self):
         load_sample_users(self.svc, self.owner)
         sample = self.sample_id('maya.customer')
-        before_id = self.profiles.view_profile(sample).profile_id
-        self.profiles.update_profile(sample, {'name': 'My Own Name', 'email': 'new@example.test'})
+        before_id = self.profiles.viewProfile(sample).profile_id
+        self.profiles.updateProfile(sample, {'name': 'My Own Name', 'email': 'new@example.test'})
         admin = UserManagementService(self.db_path)
         admin.edit_account(self.owner, sample, {'username': 'my-new-maya'})
         result = load_sample_users(self.svc, self.owner)
         self.assertEqual(result, {'created': 0, 'already_present': 8})
-        saved = self.profiles.view_profile(sample)
+        saved = self.profiles.viewProfile(sample)
         self.assertEqual(saved.name, 'My Own Name')
         self.assertEqual(saved.email, 'new@example.test')
         self.assertEqual(saved.username, 'my-new-maya')
@@ -161,11 +161,11 @@ class IntegratedUserProfileTests(unittest.TestCase):
     def test_sample_tracking_survives_account_preserving_database_reset(self):
         load_sample_users(self.svc, self.owner)
         sample = self.sample_id('emma.staff')
-        self.profiles.update_profile(sample, {'name': 'Edited Emma', 'email': 'emma-new@example.test'})
+        self.profiles.updateProfile(sample, {'name': 'Edited Emma', 'email': 'emma-new@example.test'})
         reset_database(self.svc, self.owner, with_demo=False, preserve_accounts=True)
         self.assertEqual(load_sample_users(self.svc, self.owner), {'created': 0, 'already_present': 8})
-        self.assertEqual(self.profiles.view_profile(sample).email, 'emma-new@example.test')
-        self.assertEqual(self.profiles.view_profile(sample).name, 'Edited Emma')
+        self.assertEqual(self.profiles.viewProfile(sample).email, 'emma-new@example.test')
+        self.assertEqual(self.profiles.viewProfile(sample).name, 'Edited Emma')
 
     def test_option_22_customer_profile_and_option_5_loyalty_route(self):
         load_sample_users(self.svc, self.owner)

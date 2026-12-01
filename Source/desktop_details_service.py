@@ -29,13 +29,15 @@ class DetailService:
         summary['deliverySuppliers']=', '.join(r['name'] for r in delivered) or 'No supplier deliveries recorded'
         summary['ingredients']=len(lines)
         summary['estimatedCost']=round(sum(r['unitCost']*r['quantityOrdered'] for r in lines),2) if lines and all(r['unitCost'] is not None for r in lines) else 'Not recorded for every line'
-        invoices=self.rows('''SELECT a.transactionID,a.amount,a.reference FROM AccountingTransaction a
+        invoices=self.rows('''SELECT inv.invoiceID,inv.invoiceDate,a.transactionID,a.amount,a.reference,inv.status
+            FROM AccountingTransaction a
             JOIN InventoryTransaction t ON a.sourceType='Delivery' AND a.sourceID=t.transactionID
+            LEFT JOIN SupplierInvoice inv ON inv.deliveryTransactionID=t.transactionID
             WHERE t.inventoryOrderID=?''',(pid,))
         summary['recordedInvoices']=sum(r['amount'] for r in invoices) if invoices else 'Not recorded'
         return summary,lines,invoices
 
-    def supplier(self,sid):
+    def getDetails(self,sid):
         rows=self.rows('SELECT * FROM Supplier WHERE supplierID=?',(sid,))
         if not rows:raise InventoryError('Supplier not found.')
         orders=self.rows('''SELECT DISTINCT io.* FROM InventoryOrder io LEFT JOIN InventoryTransaction t

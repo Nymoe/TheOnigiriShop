@@ -139,15 +139,35 @@ class AppearanceGuiTests(unittest.TestCase):
         self.assertEqual(self.app.theme_name, DEFAULT_THEME)
         self.assertNotIn('Colour Scheme', ' '.join(texts(self.app)))
 
-    def test_user_list_has_employee_id_not_customer_id_and_columns_end_aligned(self):
+    def test_users_table_shows_role_ids_and_profile_columns(self):
+        customer=self.app.svc.create_user('Sample Customer','customer','StrongCustomer123!','Customer',
+                                         email='customer@example.test',phone_number='514-555-0101',
+                                         date_of_birth='2002-05-23')
         self.app.show_page('Users')
         self.app.update()
         tree=self.app.data_tree
-        self.assertIn('employeeID',tree['columns'])
-        self.assertNotIn('customerID',tree['columns'])
-        self.assertEqual(tree.column('employeeID')['anchor'],'center')
-        self.assertEqual(tree.column('name')['anchor'],'center')
-        self.assertEqual(tree.heading('employeeID')['anchor'],'center')
+        columns=tree['columns']
+        for key in ('customerID','employeeID','ownerID','email','phoneNumber','dateOfBirth','profileID','loyaltyStatus','pointsBalance'):
+            self.assertIn(key,columns)
+            self.assertEqual(tree.column(key)['anchor'],'center')
+            self.assertEqual(tree.heading(key)['anchor'],'center')
+        records={row['userID']:(iid,row) for iid,row in tree.records.items()}
+        iid, customer_row=records[customer]
+        values=tree.item(iid,'values')
+        self.assertEqual(values[columns.index('dateOfBirth')], '2002-05-23')
+        self.assertEqual(customer_row['customerID'],self.app.users.get_account(self.owner,customer)['customerID'])
+        self.assertEqual(customer_row['email'],'customer@example.test')
+        self.assertEqual(customer_row['phoneNumber'],'514-555-0101')
+        self.assertTrue(customer_row['profileID'])
+        self.assertEqual(customer_row['loyaltyStatus'],'Not enrolled')
+        self.assertIsNone(customer_row['pointsBalance'])
+        self.assertIsNone(records[self.employee][1]['loyaltyStatus'])
+        self.app.loyalty.enroll_existing_customer(customer,self.owner)
+        self.app.show_page('Users')
+        enrolled=next(row for row in self.app.data_tree.records.values() if row['userID']==customer)
+        self.assertEqual((enrolled['loyaltyStatus'],enrolled['pointsBalance']),('Active',0))
+        self.assertIsNotNone(records[self.employee][1]['employeeID'])
+        self.assertIsNotNone(records[self.owner][1]['ownerID'])
 
     def test_popup_form_fits_display_and_save_cancel_visible(self):
         checks=[]

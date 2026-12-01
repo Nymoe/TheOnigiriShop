@@ -184,7 +184,7 @@ class DesktopSmokeTests(unittest.TestCase):
                 self.app.show_page(page)
                 self.app.update()
                 self.assertEqual(self.app.current_page,page)
-        self.app.feedback.submit_feedback(customer, 'Great onigiri!', 5)
+        self.app.feedback.submitFeedback(customer, 'Great onigiri!', 5)
         self.assertEqual(self.app.feedback.view_feedback(owner)[0].feedbackText, 'Great onigiri!')
         self.assertEqual(self.app.accounting.getTransactions(),[])
         self.assertEqual(self.app.payroll.payrolls(owner),[])
@@ -211,18 +211,18 @@ class DesktopSmokeTests(unittest.TestCase):
         result=load_sample_users(self.app.svc,owner)
         self.assertEqual(result['created'],8)
         self.assertEqual(load_sample_users(self.app.svc,owner)['created'],0)
-        self.app.user=self.app.svc.login('maya.customer','CustomerDemo!2026')
+        self.app.user=self.app.svc.login('maya.customer','test1234')
         for page in self.app.allowed_pages():
             self.app.show_page(page)
             self.app.update()
-        original=self.app.profile.view_profile(self.app.user['userID'])
+        original=self.app.profile.viewProfile(self.app.user['userID'])
         changes={'name':'New Maya Name','email':'maya.new@example.test',
                  'phoneNumber':'514-555-0456','dateOfBirth':'2002-01-01'}
         with patch.object(self.app,'ask',return_value=changes), \
              patch('desktop_app.messagebox.askyesno',return_value=True), \
              patch('desktop_app.messagebox.showinfo'):
             self.app.edit_profile(original)
-        updated=self.app.profile.view_profile(self.app.user['userID'])
+        updated=self.app.profile.viewProfile(self.app.user['userID'])
         self.assertEqual(updated.email,'maya.new@example.test')
         self.assertEqual(updated.name,'New Maya Name')
         customer_id=self.app.loyalty.customer_id_for_user(self.app.user['userID'])
@@ -232,7 +232,7 @@ class DesktopSmokeTests(unittest.TestCase):
         rewards=self.app.loyalty.rewards()
         self.assertEqual(rewards[0]['pointsCost'],1000)
         self.assertEqual(load_sample_users(self.app.svc,owner)['created'],0)
-        self.assertEqual(self.app.profile.view_profile(self.app.user['userID']).email,'maya.new@example.test')
+        self.assertEqual(self.app.profile.viewProfile(self.app.user['userID']).email,'maya.new@example.test')
 
 
 if __name__=='__main__':

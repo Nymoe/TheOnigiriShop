@@ -111,10 +111,15 @@ def initialize(db_path: str | Path | None = None) -> bool:
             _ensure_column(db, "User", "accountActive", "INTEGER NOT NULL DEFAULT 1 CHECK(accountActive IN (0,1))")
             _ensure_column(db, "InventoryItem", "unit", "TEXT NOT NULL DEFAULT 'unit'")
             _ensure_column(db, "InventoryOrder", "notes", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(db, "InventoryOrder", "createdByUserID", "INTEGER")
+            _ensure_column(db, "InventoryOrder", "approvedByOwnerID", "INTEGER")
+            _ensure_column(db, "InventoryOrder", "approvedAt", "TEXT")
             _ensure_column(db, "InventoryOrder", "supplierID", "INTEGER REFERENCES Supplier(supplierID)")
             _ensure_column(db, "InventoryOrderLine", "receivedQuantity", "REAL NOT NULL DEFAULT 0")
             _ensure_column(db, "InventoryOrderLine", "unitCost", "REAL CHECK(unitCost >= 0)")
             _ensure_column(db, "Order", "createdByUserID", "INTEGER")
+            _ensure_column(db, "Order", "deletedAt", "TEXT")
+            _ensure_column(db, "Order", "deletedByUserID", "INTEGER")
             # One persistent profile for every shared User row. No
             # existing User/Employee/Owner/Customer columns are replaced.
             db.execute('''
@@ -156,6 +161,15 @@ def initialize(db_path: str | Path | None = None) -> bool:
                     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     price REAL NOT NULL DEFAULT 0 CHECK(price >= 0)
                 );
+                CREATE TABLE IF NOT EXISTS MenuItem (
+                    menuItemID INTEGER PRIMARY KEY REFERENCES Recipe(recipeID),
+                    isAvailable INTEGER NOT NULL DEFAULT 1 CHECK(isAvailable IN (0,1))
+                );
+                CREATE TRIGGER IF NOT EXISTS recipe_insert_menu_item AFTER INSERT ON Recipe
+                BEGIN
+                    INSERT INTO MenuItem(menuItemID) VALUES (NEW.recipeID);
+                END;
+                INSERT OR IGNORE INTO MenuItem(menuItemID) SELECT recipeID FROM Recipe;
                 CREATE TABLE IF NOT EXISTS RecipeIngredient (
                     recipeID INTEGER NOT NULL,
                     ingredientID INTEGER NOT NULL,
@@ -168,6 +182,7 @@ def initialize(db_path: str | Path | None = None) -> bool:
                     orderID INTEGER NOT NULL,
                     recipeID INTEGER NOT NULL,
                     quantity INTEGER NOT NULL CHECK(quantity > 0),
+                    unitPrice REAL CHECK(unitPrice >= 0),
                     PRIMARY KEY(orderID, recipeID),
                     FOREIGN KEY(orderID) REFERENCES "Order"(orderID),
                     FOREIGN KEY(recipeID) REFERENCES Recipe(recipeID)
@@ -189,6 +204,25 @@ def initialize(db_path: str | Path | None = None) -> bool:
                     FOREIGN KEY(customerOrderID) REFERENCES "Order"(orderID),
                     FOREIGN KEY(inventoryOrderID) REFERENCES InventoryOrder(inventoryOrderID)
                 );
+                CREATE TABLE IF NOT EXISTS SupplierInvoice (
+                    invoiceID INTEGER PRIMARY KEY,
+                    invoiceDate TEXT NOT NULL,
+                    amount REAL NOT NULL CHECK(amount > 0),
+                    status TEXT NOT NULL CHECK(status = 'Validated'),
+                    reference TEXT,
+                    supplierID INTEGER REFERENCES Supplier(supplierID),
+                    deliveryTransactionID INTEGER NOT NULL UNIQUE REFERENCES InventoryTransaction(transactionID)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_supplier_invoice_reference
+                    ON SupplierInvoice(COALESCE(supplierID,0),reference COLLATE NOCASE)
+                    WHERE reference IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS Payment (
+                    paymentID INTEGER PRIMARY KEY,
+                    orderID INTEGER NOT NULL UNIQUE REFERENCES "Order"(orderID),
+                    amount REAL NOT NULL CHECK(amount >= 0),
+                    paymentMethod TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status = 'Confirmed')
+                );
                 CREATE INDEX IF NOT EXISTS idx_inv_transactions_ingredient
                     ON InventoryTransaction(ingredientID, transactionID);
                 CREATE INDEX IF NOT EXISTS idx_inv_alerts_ingredient
@@ -196,6 +230,7 @@ def initialize(db_path: str | Path | None = None) -> bool:
                 CREATE INDEX IF NOT EXISTS idx_inv_orderlines_order
                     ON InventoryOrderLine(inventoryOrderID);
             ''')
+            _ensure_column(db, 'OrderRecipe', 'unitPrice', 'REAL CHECK(unitPrice >= 0)')
             # Only option 21 -> 7 populates this import ledger. This table stores
             # provenance, not sample users, so edited sample profiles remain editable
             # without the next optional import overwriting their changes.
@@ -349,6 +384,15 @@ def initialize(db_path: str | Path | None = None) -> bool:
                 CREATE INDEX IF NOT EXISTS idx_payroll_entries_payroll
                     ON PayrollEntry(payrollID);
             ''')
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS PayStub (
+                    payStubID INTEGER PRIMARY KEY,
+                    entryID INTEGER NOT NULL UNIQUE REFERENCES PayrollEntry(entryID),
+                    issuedDate TEXT NOT NULL,
+                    netAmount REAL NOT NULL,
+                    content TEXT NOT NULL
+                )
+            """)
             _ensure_column(db, 'Payroll', 'payTime', 'TEXT')
             # Both historical accounting layouts are supported: payroll used
             # date/type; the separate ledger used transactionDate/transactionType.

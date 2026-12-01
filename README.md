@@ -1,47 +1,30 @@
 # The Onigiri Shop — Management System
 
-This Python application provides desktop and command-line interfaces for The Onigiri Shop management system. It manages ingredients, recipes, orders, inventory deductions, low-stock alerts, suppliers and purchasing, customer/employee accounts, self-service profiles, loyalty points and rewards, employee payroll, a shared Accounting Ledger, and sales/inventory/revenue trend predictions, plus customer feedback submission and staff review. Owners can optionally load separate test datasets for inventory, accounting, trends and payroll.
+This application brings together inventory, recipes, customer orders, purchasing, loyalty, payroll, accounting, forecasting, and feedback for The Onigiri Shop. The desktop and command-line interfaces share a SQLite database.
 
-Use the [desktop application](#desktop-application) for graphical setup and daily work. The [command-line interface](#command-line-interface) has its own launch instructions and numbered menu reference.
+## Quick Start
 
-**The database is persistent.** Source launches use `Data/btm495.db` in the application folder (the existing filename is retained so older installations keep working). The application creates that file **only if it does not already exist**. On subsequent launches, it reads and updates the same file; it does not wipe the database on startup.
+1. **Launch on Windows.** Extract the project to a writable folder and double-click **`START_HERE.bat`**. It launches the bundled **`TheOnigiriShop.exe`** without requiring Python. On first launch, choose **Yes** in the Windows dialog to create the database in this copy of the project. If you open the executable directly, it can reuse a database selected on an earlier launch. See [Windows executable and desktop shortcut](#windows-executable-and-desktop-shortcut) for database selection options.
+2. **Create the first account.** On a fresh database, choose **Set up Owner account**, create your own username and password, and sign in. The application starts with an empty database and has no default Owner credentials.
+3. **Load the demonstration data.** While signed in as Owner, open **Demo & backups**, choose **Run Load complete demo**, confirm the import, and enter your Owner password. The demo adds fictional records and accounts for the main workflows. The [sample account list](#optional-fictional-customerstaff-logins-21--7) gives the usernames if you want to try the Employee or Customer view.
 
-> **Important:** The reset and restore options *do* replace the active database, but only when an Owner selects and confirms those actions. Every reset creates a backup first. If other applications or modules share this SQLite file, read [Section 8](#8-sample-data-backups-resets-and-restore) before performing a reset.
+### Run from Python source
 
----
-
-## Desktop application
-
-The desktop and command-line interfaces share the same restaurant data and services. Source launches use the **same `Data/btm495.db` in the main application folder**,
-regardless of the terminal's working directory. Existing IDs, passwords, profiles,
-stock and history are retained. Keep your existing database in this installation's
-`Data/` folder; running another extracted copy uses that copy's own database location. The executable uses the database selected at launch or pinned in its shortcut.
-
-### Launch and requirements
-
-On Windows, double-click **`START_HERE.bat`** in the project folder. It opens the
-desktop app with that folder's `Data/btm495.db`. If the file is missing, the
-launcher opens a Windows dialog asking whether to create a fresh database in the same folder. This launch
-keeps the saved database choice for direct executable launches.
-
-The launcher uses the bundled **TheOnigiriShop.exe** when present and Python
-otherwise. To run the desktop interface from source directly, use:
+From the project folder, run this command on Windows:
 
 ```bat
 py Source/desktop_app.py
 ```
 
-On macOS/Linux, run `python3 Source/desktop_app.py`. Tkinter and a graphical desktop
-session are required. To check Tkinter in the environment used to launch the app,
-run `py -m tkinter` on Windows or `python3 -m tkinter` on macOS/Linux. If the module
-is unavailable, enable Tcl/Tk in your Python installation or install your operating
-system's matching Tkinter package. The CLI remains available through
-**`Tools/Advanced/START_CLI.bat`** or `py Source/inventory_cli.py`, even without Tkinter.
+On macOS or Linux, run `python3 Source/desktop_app.py`. The desktop app needs Python 3.10 or later, Tkinter, and a graphical desktop session. Use `py -m tkinter` on Windows or `python3 -m tkinter` on macOS or Linux to check that Tkinter is available. For forecast graphs, install Matplotlib in the same Python environment using `py -m pip install matplotlib` or `python3 -m pip install matplotlib`. Numerical forecasts are available without Matplotlib. See the [command-line interface](#command-line-interface) for terminal-based use.
 
-The Windows desktop launcher keeps the console available so startup/import errors
-are visible. Matplotlib remains optional: `py -m pip install matplotlib` enables
-graphs in the same Python environment. Numerical reports work without it. No other
-third-party runtime package is required.
+### Local files and directories
+
+Git excludes `Data/`, `Build/`, and `Backups/` from the submission. Source launches use `Data/btm495.db` in the project folder, regardless of the terminal's working directory. The Windows launcher uses the same location and asks before creating a missing database. Database initialization creates `Data/` and `btm495.db` as needed. The application keeps that database on subsequent launches. The first backup operation creates `Backups/` for the project database. The build command creates `Build/` for its intermediate files. Ordinary startup does not require `Build/` or `Backups/`.
+
+Keep your local database and backups when updating the application. See [Sample data, backups, resets and restore](#8-sample-data-backups-resets-and-restore) before replacing an active database.
+
+## Desktop application
 
 ### Login, navigation and appearance
 
@@ -52,13 +35,13 @@ third-party runtime package is required.
 - The app starts full screen. **F11** toggles full screen; **Escape** returns to a
   regular window. **Log out** and **Exit** are together at the top right.
 - Staff use a scrolling sidebar for Dashboard, Inventory, Recipes, Orders,
-  Suppliers, Purchase orders, Alerts, Inventory history, Loyalty, Feedback, and Trends. My profile is pinned beneath the account name at the bottom left, above equally sized white accessibility (left) and settings (right) icon buttons. The buttons have matching gaps and bottom margin. Owners additionally have Accounting, Payroll, Users,
+  Suppliers, Purchase orders, Alerts, Inventory history, Loyalty, Feedback, and Trends. My profile, Accessibility and Settings are at the bottom of the sidebar. Owners additionally have Accounting, Payroll, Users,
   and Demo & backups. Customers have Dashboard, their own Loyalty and Feedback,
   My profile, and Settings. They cannot access administrative screens or actions.
 - Main tables have search, column filters, sorting and horizontal/vertical scrolling.
   Click a heading to sort, select a row to prefill an action's ID, or double-click
   a row to inspect its displayed values. Click empty space to clear the current
-  row or highlighted search text. The search query stays in place. Long forms
+  row or highlighted search text and keep the search query. Long forms
   scroll and have Save/Cancel controls. App popups use a theme-coloured header
   with a close button at the top right. Closing or cancelling an unfinished
   form discards that form's input.
@@ -125,80 +108,29 @@ Inventory and Recipes show a photo in the first column. The New Order recipe pic
 | Screen | Workflow |
 |---|---|
 | Orders | Create a graphical cart and save it as Pending. Select an optional customer by name or Customer ID from the list. Linked orders can proceed to checkout immediately, or you can choose **Complete order** later. Only completion deducts stock and records payment and any loyalty points. **Assign customer**, **Cancel order** and **View order lines** are also available. |
-| Loyalty checkout | An unenrolled linked Customer can be enrolled before completion. The reward dropdown shows active rewards the customer can afford and apply to the order total, along with an Earn Points Only option. Review the discount, net sale, and points, then confirm the payment received outside the app. Payment, stock, status, loyalty, and the sale commit together. Cancellation leaves the order Pending. |
+| Loyalty checkout | An unenrolled linked Customer can be enrolled before completion. The reward dropdown shows active rewards within the customer's points balance and marks those that need a larger order. Earn Points Only is the default. Review the discount, net sale, and points, then confirm the payment received outside the app. Payment, stock, status, loyalty, and the sale commit together. Cancellation leaves the order Pending. |
 | Loyalty | Staff can list/find customers, enroll accounts using their **User ID**, register walk-ins, view balances/history and process older completed orders once, including orders with recorded times. Later loyalty processing can award points without deducting stock again. Apply discounts before confirming payment. After walk-in registration, choose **View Credentials** in the green confirmation bar to display the username and entered/generated password once; give them to the customer before dismissing the confirmation. Customer account forms use **User IDs**. The New Order picker displays the separate Customer ID and User ID. Owners also manage rewards and loyalty status and can view the date-range loyalty report. |
 | Inventory | View stock and LOW/OK status, add ingredients, set thresholds, adjust quantities or receive stock. Selecting an inventory row prefills its Ingredient ID for Adjust Stock and Receive Stock, with the quantity field ready for typing. An optional adjustment value creates a linked Inventory Adjustment; blank values never create financial amounts. |
 | Deliveries | Enter the ingredient, quantity, optional supplier/PO, optional invoice amount, reference, and invoice date. Manual receiving under Inventory records one ingredient per action; PO receiving collects all delivered ingredient quantities and one optional invoice in a single receipt. Never repeat a whole invoice on each line. PO validation and partial-delivery rules use the existing service. Without an amount, stock still updates and the app explains that no Purchase was posted. |
 | Suppliers | Select a supplier, then use **Modify supplier details** to edit its name/contact information without replacing its ID or history. **Set supplied ingredient** also defaults to the selected supplier. |
-| Purchase orders | Choose a supplier and ingredients from dropdowns showing current stock and LOW STOCK tags; enter quantities and optional unit costs. Employees submit orders for owner approval. Owners review the order details and approve it for receiving. Staff receive approved orders with one quantity per ingredient and an optional invoice. Creating the PO does not increase inventory. |
+| Purchase orders | Choose a supplier and ingredients from dropdowns showing current stock and LOW STOCK tags; enter quantities and optional unit costs. Employees submit orders for owner approval. Owners review the order details and approve it for receiving. Staff receive approved orders from the list or from the order details window, with one quantity per ingredient and an optional invoice. Creating the PO does not increase inventory. |
 | Users | Owners create, inspect, edit, enable/disable, reset passwords, change roles or delete unused accounts. Editing supports username, date of birth and clearing optional fields. Historical dependencies prevent unsafe deletion/role changes. The Users table shows separate Customer, Employee, Owner and User IDs, plus contact and profile details. Customer rows also show their loyalty status and points balance. Customer IDs are visible before loyalty enrollment. |
 | Payroll | Set employee rates, open a period, enter hours, review saved entries, calculate, approve, view stubs and mark Paid. Eligible employees are listed alphabetically. Use **Add** to stage each employee's hours, then **Save** to commit the entire batch together; Cancel discards unsaved entries. Payroll entries show employee names beside Employee IDs. A Draft payroll is validated before hour entry; eligible employees need a positive rate. Approved/Paid runs cannot be edited. Payment records one linked Expense and does not transfer money. |
 | Accounting | View/add/edit permitted entries, reconcile, review/resolve discrepancies and inspect reconciliation history. **Review historical order sales** combines the order list and selection in one window before importing; check manual Sales first to avoid duplicate revenue. Sample accounting imports remain optional and Owner-authorized. |
 | Feedback | Customers submit text with an optional 1–5 rating and view only their own submissions. Staff review all submissions and mark them Reviewed. Loyalty enrollment is not required. |
 | Trends | Select Sales, Revenue or Ingredient, optionally set an inclusive date range, then press Generate. Forecasts show numerical results and an embedded Matplotlib graph with the recorded-history table directly below it. Forecasts still average the latest three recorded dates. Ingredient reports use the ingredient's actual unit and include stock/reorder levels, seven-day estimates and coverage assumptions. Missing history or graph support produces an explanatory message. Viewing trends changes no business history. |
-| Demo & backups | Owners can load the **complete demo** or individual sample datasets, or create a backup. The complete demo includes fictional accounts, loyalty histories and redemptions, payment records, feedback, purchasing and invoices, stock alerts, payroll and issued stubs, and a positive sample ledger balance. It leaves demo customers with points for at least one reward and stock for pending orders plus twelve more servings of each demo recipe. It is staged, checked, backed up and applied once without duplicating a repeated import. Imports preserve existing repeat-safety and authorization checks. **Reset business data**, **Factory reset** and **Restore backup** are also available here. They require Owner password verification, typed RESET/RESTORE confirmation, and automatic safety backups. The session returns to login after replacement. |
-
-Both interfaces continue using the existing accounting schema compatibility logic
-for `date`/`type` and `transactionDate`/`transactionType`. No core schema replacement
-or database reset is needed for the desktop interface. Preserve `Data/` and `Backups/`
-when replacing source files.
+| Demo & backups | Owners can load the **complete demo** or individual sample datasets, or create a backup. The complete demo includes fictional accounts, loyalty histories and redemptions, payment records, feedback, purchasing and invoices, stock alerts, payroll and issued stubs, and a positive sample ledger balance. A fresh full demo loads 100 customer orders and leaves demo customers with points for at least one reward and stock for pending orders plus twelve more servings of each demo recipe. On a fresh demo, completing an order for two Plain Onigiri can trigger a rice alert. The confirmed Demo Rice Delivery purchase order is ready for a partial receipt. It is staged, checked, backed up and applied once without duplicating a repeated import. Imports preserve existing repeat-safety and authorization checks. **Reset business data**, **Factory reset** and **Restore backup** are also available here. They require Owner password verification, typed RESET/RESTORE confirmation, and automatic safety backups. The session returns to login after replacement. |
 
 ### Display and record details
 
-Cards, action buttons, text fields, dropdowns, table/list containers, record panels
-and navigation highlights use softly rounded corners across the desktop interface.
-Windows controls retain their native input, focus and selection behaviour; rounding
-uses small antialiased corner images with borders of consistent thickness, without
-adding a UI dependency. Cards use the same blended corners and straight borders.
-Joined dropdowns keep the shared
-field/list seam square while rounding their exposed outer corners.
-Button corners remain rounded during mouse presses and keyboard activation.
-Popup details use themed text panels and rounded notebook tabs. Table headers,
-hovered/selected rows and focus outlines follow consistent rounded edges, including
-after scrolling or changing selection. Dashboard feedback and quick-action panels
-align with the outside edges of its metric cards.
+The desktop header clock uses **EST (UTC-05:00)**. Tables display timestamps in
+**MM-DD-YYYY HH:MM:SS EST** format. Older date-only records may display midnight
+in general tables. Trends identifies them as **Time Not Recorded**.
 
-Navigation uses compact, left-aligned module labels and a smoothly sliding,
-full-row selection highlight with a light accent edge in every colour scheme. Menu
-labels stay in place; the moving highlight reveals bold text from the top or bottom
-as it reaches each label. Previously opened tabs reuse their layout, filters,
-selections, and scroll position while the database is unchanged. After login, the
-app prepares small unopened tabs one at a time during idle periods. Ready tabs
-open while the highlight slides. Large tables and stale views load on demand.
-Account name, role, username, My profile and the accessibility/settings icons remain
-at the bottom left.
-Forms are laid out and centred before appearing, including with larger text. The header has a live
-clock in **EST (UTC-05:00)**. Table dates use **MM-DD-YYYY HH:MM:SS EST**.
-Historical date-only values display local midnight because no time was recorded;
-stored dates remain unchanged. Table headings and values are centered in equal-width
-columns. Scrollbars appear only when content overflows and use slim, rounded thumbs
-without arrow buttons. Dropdowns use flat, theme-aware fields, chevrons, and complete accent outlines on hovered fields and their open lists, while
-preserving keyboard selection and type-ahead behavior. Opening a dropdown keeps
-the field's theme background and text colour, without highlighting its current text.
-Hovering anywhere over a
-dropdown, including its text and arrow, smoothly fades the full outline in and out.
-Open dropdowns retain their accent outline. Selecting an option or moving away
-fades it out; retained keyboard focus does not keep the hover outline on.
-Dropdowns use native border
-drawing to keep wide selectors, including Settings, responsive. Open lists align
-with the field's outer edges and share a single thin divider, whether they open
-above or below the field. Dropdown fields and options share 12-point Segoe UI text
-and aligned left padding. Option rows are at least 32 pixels tall for easier selection;
-the default size is retained elsewhere unless a larger accessibility text size is selected. Search fields and dropdowns have matching heights, fonts and theme colours, including Midnight. Dropdown choices and sort selectors use readable title-style labels; stored values are unchanged. Arrow keys, Enter, Escape, Tab, type-ahead,
-mouse selection and list scrolling remain available.
-Update Alert Status, Mark Reviewed and Resolve Selected Discrepancy are enabled and
-fade to the theme accent only for eligible selected rows. Their transitions match
-the dropdown fade; reduced motion applies to both. Filtering away a selection
-disables the action. Discrepancy action and Close buttons have equal widths.
-Restore Backup and Reset Business Data share the secondary button colour in every
-theme. Factory Reset remains red in every theme. Reset/restore actions are ordered
-Restore Backup, Reset Business Data, Factory Reset.
-
-My Profile presents labelled information rows with separators and read-only username
-and role, plus Edit Profile.
-
-Filters retain all valid
-status choices even when no matching records exist and explain empty results.
+Previously opened pages retain their filters, selections and scroll position
+while the data is unchanged. Dropdowns support arrow keys, Enter, Escape, Tab,
+type-ahead and mouse selection. Status actions such as **Mark Reviewed** are
+available only when an eligible row is selected.
 
 New demo imports use varied fictional business-hour times for orders, stock events,
 accounting, loyalty and feedback. Linked order consumption and Sales share a completion
@@ -261,8 +193,7 @@ Python, Tkinter, Matplotlib with the TkAgg graph backend, and the application ic
 The destination computer does not need Python. Restaurant databases and backups
 are never bundled in the executable.
 
-**For this existing source installation:** run `Tools/CREATE_DESKTOP_SHORTCUT.bat` after
-building. When `Data/btm495.db` exists, the shortcut uses that exact file in place,
+**Optional desktop shortcut:** run `Tools/CREATE_DESKTOP_SHORTCUT.bat`. When `Data/btm495.db` exists, the shortcut uses that exact file in place,
 with backups in the main application folder's `Backups/`. The CLI and shortcut therefore share the same data. Shortcut creation does
 not open the business application or migrate the database. An unrelated desktop
 shortcut with the same name is not overwritten; a numbered shortcut is created instead.
@@ -325,8 +256,6 @@ The executable is written directly to the main folder, with intermediate files
 in `Build/`; no `dist/` folder is needed. Build output never includes restaurant
 databases or backups. Build tools are required
 only for building; they are not additional source-app runtime requirements.
-
-Buttons and table rows provide hover feedback. Column resizing retains the responsive, even-width grid. Restaurant-inspired colour schemes are appearance presets only.
 
 ---
 
@@ -414,12 +343,9 @@ TheOnigiriShop-main/
     START_HERE.bat             Windows desktop launcher
     TheOnigiriShop.exe          Windows application
     README.md                  Setup and usage
+    .gitignore                 Local and generated files excluded from Git
     Source/                    All Python application modules
         Assets/                Application and white accessibility/settings icons
-    Data/                      Persistent databases, including personal copies
-        btm495.db              Default shared restaurant database
-    Backups/                   Backups for databases in this project's Data folder
-    Build/                     Generated executable build files
     Test Cases/                Automated tests
     Tools/                     Windows test runner and build configuration
         Advanced/START_CLI.bat  Windows command-line launcher
@@ -946,7 +872,7 @@ Each gets a Profile with fictional contact information and birth date. Repeating
 
 | Sub-option | Action | What is saved or replaced? |
 |---|---|---|
-| **1 — Load sample data** | Opens a submenu with separate starter shop, trend-history, accounting and payroll samples. | These imports add only their selected records; they do not reset the database. Owner password verification and confirmation are required. See the next table. |
+| **1 — Load sample data** | Opens a submenu with separate starter shop, trend-history, accounting and payroll samples. | These imports add only their selected records; they do not reset the database. Owner password verification and confirmation are required. See [Included sample data](#included-sample-data). |
 | **2 — Create backup** | Copies the current database to its configured backup folder (`Backups/` for project data). | **Does not change** the active database. |
 | **3 — Backup + reset + sample data** | Creates a backup, clears the live database and loads the supplied sample dataset. | **Preserves Customer/Employee/Owner login accounts, profiles and employee hourly rates**; clears loyalty, payroll and business transactions. Use when a consistent starting dataset is needed. |
 | **4 — Backup + reset empty** | Creates a backup and prepares a blank set of business tables. | **Preserves login accounts, profiles and employee hourly rates**; clears loyalty, payroll and other business records. |
@@ -981,7 +907,7 @@ Only the starter shop dataset is included automatically when you choose **21 →
 
 All sample quantities, supplier contacts and menu prices are fictional.
 
-**To load sample data:** choose **21 → 1** when the inventory is empty. To clear existing business data and reload the same sample dataset, use **21 → 3**. This resets the entire shared database, so back up or coordinate with any other applications using it first.
+**To load starter shop data:** choose **21 → 1 → 1** when the inventory is empty. To clear existing business data and reload the same sample dataset, use **21 → 3**. This resets the entire shared database, so back up or coordinate with any other applications using it first.
 
 #### Where backups go
 

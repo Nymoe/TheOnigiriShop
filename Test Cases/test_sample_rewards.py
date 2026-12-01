@@ -154,13 +154,13 @@ class SampleRewardTests(unittest.TestCase):
         recipe = self.inventory.add_recipe('Sample Rice Ball', 10)
         self.inventory.set_recipe_ingredient(recipe, ingredient, 10)
         expensive_order = self.inventory.create_customer_order({recipe: 10}, self.owner)
-        self.inventory.complete_customer_order(expensive_order, self.owner)
+        self.inventory.completeOrder(expensive_order, self.owner)
         earned = self.loyalty.process_eligible_purchase(self.owner, customer_id, expensive_order)
         self.assertEqual(earned['balanceAfter'], 1000)
         reward_id = next(r['rewardID'] for r in self.loyalty.rewards() if r['pointsCost'] == 1000)
         small_order = self.inventory.create_customer_order({recipe: 1}, self.owner)
-        self.inventory.complete_customer_order(small_order, self.owner)
-        redeemed = self.loyalty.redeem_reward(self.owner, customer_id, small_order, reward_id)
+        self.inventory.completeOrder(small_order, self.owner)
+        redeemed = self.loyalty.processRedemption(self.owner, customer_id, small_order, reward_id)
         self.assertEqual((redeemed['pointsRedeemed'], redeemed['pointsEarned'],
                           redeemed['discountAmount'], redeemed['finalAmount'], redeemed['balanceAfter']),
                          (1000, 50, 5.0, 5.0, 50))

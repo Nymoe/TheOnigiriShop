@@ -8,7 +8,7 @@ Run these actions only when no other app is using the SQLite file.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import sqlite3
@@ -16,10 +16,11 @@ import tempfile
 from uuid import uuid4
 
 from inventory_db import DEFAULT_DB, connect, transaction
-from inventory_service import InventoryError, InventoryService
-from accounting_service import post_source_transaction
+from inventory_service import InventoryError, InventoryService, NO_PAYMENT_DUE, Payment, SupplierInvoice
+from accounting_service import postTransaction
 from payroll import Employee, Payroll, PayrollEntry
-from demo_timestamps import snapshot_demo_events, randomize_new_demo_events
+from payroll_service import issue_pay_stubs
+from demo_timestamps import EST, snapshot_demo_events, randomize_new_demo_events
 from application_paths import backup_folder
 
 # Fictional sample quantities and prices, not live business records.
@@ -66,10 +67,7 @@ def populate_demo_data(svc: InventoryService, user_id: int) -> dict[str, int]:
     """Insert a cohesive shop scenario in ONE transaction; refuse nonempty data."""
     with transaction(svc.db_path) as db:
         event_boundary=snapshot_demo_events(db)
-        user = db.execute('SELECT role FROM "User" WHERE userID=? AND passwordHash IS NOT NULL',
-                          (user_id,)).fetchone()
-        if not user or user['role'] != 'Owner':
-            raise InventoryError("Only a logged-in Owner can populate demo data.")
+        owner_id = _require_demo_owner(db, user_id)
         for table in ('InventoryItem', 'Recipe', 'Supplier', 'InventoryTransaction',
                       'InventoryOrder', 'InventoryAdjustment', 'LowStockAlert', 'OrderRecipe'):
             if db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
@@ -102,15 +100,17 @@ def populate_demo_data(svc: InventoryService, user_id: int) -> dict[str, int]:
                 db.execute('INSERT INTO RecipeIngredient(recipeID,ingredientID,quantityRequired) '
                            'VALUES(?,?,?)', (recipe_id, ingredient_ids[ingredient], quantity))
 
+        business_day = datetime.now(EST).date().isoformat()
+
         def insert_order(items: dict[str, int], status: str) -> int:
             total = round(sum(prices[name] * qty for name, qty in items.items()), 2)
             order_id = db.execute(
                 'INSERT INTO "Order"(orderDate,totalAmount,status,createdByUserID) '
-                'VALUES(date("now"),?,?,?)', (total, 'Pending', user_id)
+                'VALUES(?,?,?,?)', (business_day, total, 'Pending', user_id)
             ).lastrowid
             for recipe_name, count in items.items():
-                db.execute('INSERT INTO OrderRecipe(orderID,recipeID,quantity) VALUES(?,?,?)',
-                           (order_id, recipe_ids[recipe_name], count))
+                db.execute('INSERT INTO OrderRecipe(orderID,recipeID,quantity,unitPrice) VALUES(?,?,?,?)',
+                           (order_id, recipe_ids[recipe_name], count, prices[recipe_name]))
             if status == 'Completed':
                 # Same ingredient calculations/stock/audit methods used by the service.
                 required = {}
@@ -120,12 +120,13 @@ def populate_demo_data(svc: InventoryService, user_id: int) -> dict[str, int]:
                         iid = ingredient_ids[ingredient_name]
                         required[iid] = required.get(iid, 0) + amount * count
                 for iid, amount in required.items():
-                    svc._apply_change(db, iid, -amount, user_id, 'Customer Order',
-                                      customer_order_id=order_id,
-                                      notes='Completed demo customer order')
+                    svc.applyToInventory(db, iid, -amount, user_id, 'Customer Order',
+                                         customer_order_id=order_id,
+                                         notes='Completed demo customer order')
                 db.execute('UPDATE "Order" SET status="Completed" WHERE orderID=?', (order_id,))
-                post_source_transaction(
-                    db, kind='Sale', when=datetime.now().date().isoformat(),
+                Payment(total, 'Cash' if total else NO_PAYMENT_DUE).confirmPayment(db, order_id)
+                postTransaction(
+                    db, kind='Sale', when=business_day,
                     description=f'Completed customer order #{order_id}',
                     reference=f'ORDER-{order_id}', amount=total,
                     source_type='Order', source_id=order_id,
@@ -138,8 +139,10 @@ def populate_demo_data(svc: InventoryService, user_id: int) -> dict[str, int]:
 
         # A partially received purchase order demonstrates supplier delivery.
         po_id = db.execute(
-            'INSERT INTO InventoryOrder(orderDate,status,notes) '
-            'VALUES(date("now"),?,?)', ('Partially Received', 'Sample reorder - delivery in progress')
+            'INSERT INTO InventoryOrder(orderDate,status,notes,supplierID,createdByUserID,approvedByOwnerID,approvedAt) '
+            'VALUES(?,?,?,?,?,?,datetime("now"))',
+            (business_day, 'Partially Received', 'Sample reorder - delivery in progress',
+             supplier_ids['North Shore Rice & Dry Goods (Demo)'], user_id, owner_id)
         ).lastrowid
         for name, quantity, received in [
             ('Sushi Rice', 2000, 150), ('Nori Sheets', 50, 0), ('Canned Tuna', 700, 0)
@@ -148,9 +151,9 @@ def populate_demo_data(svc: InventoryService, user_id: int) -> dict[str, int]:
             db.execute('INSERT INTO InventoryOrderLine(inventoryOrderID,ingredientID,quantityOrdered,receivedQuantity) '
                        'VALUES(?,?,?,?)', (po_id, ingredient_id, quantity, received))
             if received:
-                svc._apply_change(db, ingredient_id, received, user_id, 'Supplier Delivery',
-                                  supplier_id=supplier_ids['North Shore Rice & Dry Goods (Demo)'],
-                                  inventory_order_id=po_id, notes='Partial demo delivery')
+                svc.applyToInventory(db, ingredient_id, received, user_id, 'Supplier Delivery',
+                                     supplier_id=supplier_ids['North Shore Rice & Dry Goods (Demo)'],
+                                     inventory_order_id=po_id, notes='Partial demo delivery')
 
         randomize_new_demo_events(db,event_boundary)
         return {'ingredients': len(ingredient_ids), 'suppliers': len(supplier_ids),
@@ -183,15 +186,20 @@ def _finish_demo_run(db: sqlite3.Connection, key: str) -> None:
     db.execute('INSERT INTO DemoDataSet(dataset) VALUES (?)', (key,))
 
 
-def populate_trend_history(svc: InventoryService, user_id: int) -> dict[str, int]:
-    """Add 12 days of real stock deductions and source-linked Sales to sample recipes.
+def populate_trend_history(svc: InventoryService, user_id: int, *, extended: bool = False) -> dict[str, int]:
+    """Add historical stock deductions and source-linked Sales for sample recipes.
 
     Inventory and financial postings share one SQLite transaction. If stock must
     be replenished, a sample received purchase order and invoice are also recorded.
     """
     daily_order_counts = (2, 2, 3, 2, 3, 3, 4, 3, 4, 4, 5, 6)
+    if extended:
+        # The complete demo needs 47 more historical orders to reach 100.
+        earlier_counts = (2, 3, 4, 2, 4, 3, 4, 3, 4, 3, 4, 3, 4, 4)
+        daily_order_counts = earlier_counts + daily_order_counts
+    business_day = datetime.now(EST).date()
     with transaction(svc.db_path) as db:
-        _require_demo_owner(db, user_id)
+        owner_id = _require_demo_owner(db, user_id)
         _check_demo_run(db, 'trend_12day_v1')
         event_boundary=snapshot_demo_events(db)
         starter_supplier = db.execute('SELECT supplierID FROM Supplier WHERE name=?',
@@ -219,7 +227,7 @@ def populate_trend_history(svc: InventoryService, user_id: int) -> dict[str, int
         schedule = []
         needed = {}
         for day_idx, count in enumerate(daily_order_counts):
-            day = (date.today() - timedelta(days=len(daily_order_counts) - day_idx)).isoformat()
+            day = (business_day - timedelta(days=len(daily_order_counts) - day_idx)).isoformat()
             for order_idx in range(count):
                 rid = recipe_ids[(day_idx * 2 + order_idx) % len(recipe_ids)]
                 servings = 1 + ((day_idx + order_idx) % 3)
@@ -241,29 +249,29 @@ def populate_trend_history(svc: InventoryService, user_id: int) -> dict[str, int
 
         purchases = 0
         if restock:
-            restock_day = (date.today() - timedelta(days=13)).isoformat()
+            restock_day = (business_day - timedelta(days=len(daily_order_counts) + 1)).isoformat()
             db.execute('''INSERT OR IGNORE INTO Supplier(name,contactInfo) VALUES (?,?)''',
                        ('Onigiri Wholesale Supplier (Demo)', 'wholesale@example.test'))
             supplier_id = db.execute('SELECT supplierID FROM Supplier WHERE name=?',
                                      ('Onigiri Wholesale Supplier (Demo)',)).fetchone()['supplierID']
-            po_id = db.execute('''INSERT INTO InventoryOrder(orderDate,status,notes)
-                                  VALUES (?,?,?)''',
-                               (restock_day, 'Received', 'Sample stock for historical order activity')).lastrowid
+            po_id = db.execute('''INSERT INTO InventoryOrder
+                                  (orderDate,status,notes,supplierID,createdByUserID,approvedByOwnerID,approvedAt)
+                                  VALUES (?,?,?,?,?,?,?)''',
+                               (restock_day, 'Received', 'Sample stock for historical order activity',
+                                supplier_id, user_id, owner_id, restock_day + 'T08:00:00')).lastrowid
             movements = []
             for iid, qty in restock.items():
                 db.execute('''INSERT INTO InventoryOrderLine
                     (quantityOrdered,receivedQuantity,inventoryOrderID,ingredientID)
                     VALUES (?,?,?,?)''', (qty, qty, po_id, iid))
-                svc._apply_change(db, iid, qty, user_id, 'Supplier Delivery',
-                                  supplier_id=supplier_id, inventory_order_id=po_id,
-                                  notes='Sample restock for order history',
-                                  transaction_date=restock_day + 'T09:00:00', recorded_ids=movements)
+                svc.applyToInventory(db, iid, qty, user_id, 'Supplier Delivery',
+                                     supplier_id=supplier_id, inventory_order_id=po_id,
+                                     notes='Sample restock for order history',
+                                     transaction_date=restock_day + 'T09:00:00', recorded_ids=movements)
             # Approximate wholesale amount: this is an explicitly fictional invoice.
             invoice_amount = round(sum(qty * 0.04 for qty in restock.values()), 2)
-            post_source_transaction(db, kind='Purchase', when=restock_day,
-                                    description=f'Sample stock delivery for PO #{po_id}',
-                                    reference=f'DEMO-PO-{po_id}', amount=invoice_amount,
-                                    source_type='Delivery', source_id=movements[0])
+            SupplierInvoice(restock_day, max(invoice_amount, .01), f'DEMO-PO-{po_id}').record(
+                db, supplier_id, movements[0], f'Sample stock delivery for PO #{po_id}')
             purchases = 1
 
         for day, rid, servings in schedule:
@@ -272,16 +280,17 @@ def populate_trend_history(svc: InventoryService, user_id: int) -> dict[str, int
             order_id = db.execute('''INSERT INTO "Order"
                   (orderDate,totalAmount,status,createdByUserID) VALUES (?,?,?,?)''',
                                   (day + 'T12:00:00', total, 'Pending', user_id)).lastrowid
-            db.execute('INSERT INTO OrderRecipe(orderID,recipeID,quantity) VALUES (?,?,?)',
-                       (order_id, rid, servings))
+            db.execute('INSERT INTO OrderRecipe(orderID,recipeID,quantity,unitPrice) VALUES (?,?,?,?)',
+                       (order_id, rid, servings, price))
             for ingredient in ingredients:
-                svc._apply_change(db, ingredient['ingredientID'],
-                                  -(ingredient['quantityRequired'] * servings),
-                                  user_id, 'Customer Order', customer_order_id=order_id,
-                                  notes='Completed sample historical order',
-                                  transaction_date=day + 'T12:30:00')
+                svc.applyToInventory(db, ingredient['ingredientID'],
+                                     -(ingredient['quantityRequired'] * servings),
+                                     user_id, 'Customer Order', customer_order_id=order_id,
+                                     notes='Completed sample historical order',
+                                     transaction_date=day + 'T12:30:00')
             db.execute('UPDATE "Order" SET status=? WHERE orderID=?', ('Completed', order_id))
-            post_source_transaction(db, kind='Sale', when=day,
+            Payment(total, 'Cash' if total else NO_PAYMENT_DUE).confirmPayment(db, order_id)
+            postTransaction(db, kind='Sale', when=day,
                                     description=f'Completed customer order #{order_id}',
                                     reference=f'ORDER-{order_id}', amount=total,
                                     source_type='Order', source_id=order_id)
@@ -305,6 +314,7 @@ def populate_accounting_activity(svc: InventoryService, user_id: int) -> dict[st
         (2, 'Expense', 'Sample duplicate invoice for reconciliation A', 'DEMO-DUPLICATE-1', 22.50),
         (1, 'Expense', 'Sample duplicate invoice for reconciliation B', 'DEMO-DUPLICATE-1', 22.50),
     )
+    business_day = datetime.now(EST).date()
     with transaction(svc.db_path) as db:
         _require_demo_owner(db, user_id)
         _check_demo_run(db, 'accounting_examples_v1')
@@ -318,7 +328,7 @@ def populate_accounting_activity(svc: InventoryService, user_id: int) -> dict[st
             raise InventoryError('Accounting is not initialized. Restart the application '
                                  'or check database compatibility in the README.')
         for age, kind, description, reference, amount in examples:
-            when = (date.today() - timedelta(days=age)).isoformat()
+            when = (business_day - timedelta(days=age)).isoformat()
             db.execute(f'''INSERT INTO AccountingTransaction
                 (ledgerID,"{date_col}","{type_col}",description,reference,amount)
                 VALUES (1,?,?,?,?,?)''', (when, kind, description, reference, amount))
@@ -329,6 +339,7 @@ def populate_accounting_activity(svc: InventoryService, user_id: int) -> dict[st
 
 def populate_payroll_activity(svc: InventoryService, user_id: int) -> dict[str, int]:
     """Build one fictional paid payroll using real pay and accounting calculations."""
+    business_day = datetime.now(EST).date()
     with transaction(svc.db_path) as db:
         owner_id = _require_demo_owner(db, user_id)
         _check_demo_run(db, 'payroll_examples_v1')
@@ -343,7 +354,7 @@ def populate_payroll_activity(svc: InventoryService, user_id: int) -> dict[str, 
                                  'their rate under 17 -> 7 before retrying.')
         pay_day = None
         for ago in range(3, 90):
-            candidate = (date.today() - timedelta(days=ago)).isoformat()
+            candidate = (business_day - timedelta(days=ago)).isoformat()
             if not db.execute('SELECT 1 FROM Payroll WHERE payDate=?', (candidate,)).fetchone():
                 pay_day = candidate
                 break
@@ -367,12 +378,13 @@ def populate_payroll_activity(svc: InventoryService, user_id: int) -> dict[str, 
                 (payrollID,employeeID,hoursWorked,overtimeHours,deductions,netPay)
                 VALUES (?,?,?,?,?,?)''', (payroll_id, item.employeeID, item.hoursWorked,
                                          item.overtimeHours, item.deductions, item.netPay))
-        tx_id = post_source_transaction(db, kind=expense.type, when=expense.date,
+        tx_id = postTransaction(db, kind=expense.type, when=expense.date,
                                         description=expense.description, reference=expense.reference,
                                         amount=expense.amount, source_type='Payroll', source_id=payroll_id)
         db.execute('''UPDATE Payroll SET status=?,totalAmount=?,approvedByOwnerID=?,
                       accountingTransactionID=? WHERE payrollID=?''',
                    (run.status, run.totalAmount, owner_id, tx_id, payroll_id))
+        issue_pay_stubs(db, payroll_id, issued_date=pay_day)
         randomize_new_demo_events(db,event_boundary)
         _finish_demo_run(db, 'payroll_examples_v1')
         return {'payroll_id': payroll_id, 'employees': len(run.entries),

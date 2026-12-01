@@ -18,8 +18,8 @@ import sqlite3
 from uuid import uuid4
 
 from inventory_db import connect, initialize, transaction
-from inventory_service import InventoryService, _ident, _validate_email
-from accounting_service import post_source_transaction
+from inventory_service import InventoryService, Payment, _ident, _today, _validate_email
+from accounting_service import order_sale_date, postTransaction
 from profile_service import _validate_dob, _validate_name, _validate_phone
 from loyalty_models import LoyaltyAccount, LoyaltyTransaction, Reward, Redemption
 
@@ -152,10 +152,10 @@ class LoyaltyService:
         initialize(db_path)
 
     # Customer registration reuses User, Customer and Profile.
-    def register_customer(self, employee_id: int, name: str, *, email: str | None = None,
-                          phone_number: str | None = None, username: str | None = None,
-                          password: str | None = None,
-                          date_of_birth: str | None = None) -> dict:
+    def register(self, employee_id: int, name: str, *, email: str | None = None,
+                 phone_number: str | None = None, username: str | None = None,
+                 password: str | None = None,
+                 date_of_birth: str | None = None) -> dict:
         try:
             name = _validate_name(name)
             email = _validate_email(email)
@@ -302,6 +302,37 @@ class LoyaltyService:
             acc = _account(db, customer_id)
             db.execute('UPDATE LoyaltyAccount SET status=? WHERE loyaltyAccountID=?',
                        (status, acc['loyaltyAccountID']))
+
+    def viewLoyaltyReports(self, owner_id: int, start_date: str, end_date: str) -> dict:
+        try:
+            first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        except (TypeError, ValueError) as exc:
+            raise LoyaltyError("Enter a start and end date in YYYY-MM-DD format.") from exc
+        if first.isoformat() != start_date or last.isoformat() != end_date or first > last:
+            raise LoyaltyError("Enter a valid date range in YYYY-MM-DD format.")
+        with closing(connect(self.db_path)) as db:
+            db.execute("BEGIN")
+            owner = db.execute("""SELECT 1 FROM "User" u JOIN "Owner" o ON o.userID=u.userID
+                                  WHERE u.userID=? AND u.role='Owner' AND u.accountActive=1
+                                    AND u.passwordHash IS NOT NULL""",
+                               (_ident(owner_id, "User ID"),)).fetchone()
+            if not owner:
+                raise LoyaltyError("Only an active Owner can view loyalty reports.")
+            totals = db.execute("""SELECT COUNT(DISTINCT a.customerID) AS activeCustomers,
+                                          COALESCE(SUM(t.pointsEarned),0) AS pointsEarned,
+                                          COALESCE(SUM(t.pointsRedeemed),0) AS pointsRedeemed,
+                                          ROUND(COALESCE(SUM(t.discountAmount),0),2) AS discounts
+                                   FROM LoyaltyTransaction t
+                                   JOIN LoyaltyAccount a ON a.loyaltyAccountID=t.loyaltyAccountID
+                                   WHERE substr(t.transactionDate,1,10) BETWEEN ? AND ?""",
+                                (start_date, end_date)).fetchone()
+            rewards = db.execute("""SELECT r.rewardID, r.name, COUNT(*) AS redemptions
+                                    FROM Redemption d JOIN Reward r ON r.rewardID=d.rewardID
+                                    WHERE d.status='Confirmed'
+                                      AND substr(d.redemptionDate,1,10) BETWEEN ? AND ?
+                                    GROUP BY r.rewardID, r.name ORDER BY r.name, r.rewardID""",
+                                 (start_date, end_date))
+            return {**dict(totals), "rewards": [dict(row) for row in rewards]}
 
     def view_loyalty_details(self, customer_id: int) -> dict:
         """Return current balance, order history, and available rewards."""
@@ -454,7 +485,7 @@ class LoyaltyService:
         if account.status != 'Active':
             raise LoyaltyError('This loyalty account is suspended. Contact the Owner.')
         order = db.execute('''SELECT orderID,totalAmount,status,customerID FROM "Order"
-                              WHERE orderID=?''', (_ident(order_id, 'Order ID'),)).fetchone()
+                              WHERE orderID=? AND deletedAt IS NULL''', (_ident(order_id, 'Order ID'),)).fetchone()
         if not order:
             raise LoyaltyError('Order not found.')
         if order['status'] != 'Completed' and (require_completed or order['status'] != 'Pending'):
@@ -470,6 +501,9 @@ class LoyaltyService:
         discount = Decimal('0.00')
         point_cost = 0
         if reward_id is not None:
+            if db.execute("SELECT 1 FROM Payment WHERE orderID=?", (order_id,)).fetchone():
+                raise LoyaltyError("Apply reward discounts before confirming payment. "
+                                   "You can still record earned points for this order.")
             reward = db.execute('''SELECT rewardID,name,pointsCost,discountAmount,isActive,publicUUID
                                  FROM Reward WHERE rewardID=?''',
                                 (_ident(reward_id, 'Reward ID'),)).fetchone()
@@ -517,7 +551,8 @@ class LoyaltyService:
 
     def _record_purchase_in_transaction(self, db: sqlite3.Connection, employee_id: int,
                                         customer_id: int, order_id: int,
-                                        reward_id: int | None, eligible_amount: object | None) -> dict:
+                                        reward_id: int | None, eligible_amount: object | None,
+                                        *, completed_at: str | None = None) -> dict:
         quote = self._quote(db, customer_id, order_id, reward_id, eligible_amount)
         account = _account(db, customer_id)
         # Link an order to the customer without altering order pricing/status.
@@ -527,26 +562,27 @@ class LoyaltyService:
                              WHERE loyaltyAccountID=?''',
                       (quote.new_balance, account['loyaltyAccountID'])).rowcount != 1:
             raise LoyaltyError('Unable to update loyalty balance.')
+        recorded_at = completed_at or _today()
         entry = LoyaltyTransaction.create(
             accountID=account['loyaltyAccountID'], orderID=quote.order_id,
             employeeUserID=employee_id, purchaseAmount=quote.purchase_amount,
             eligibleAmount=quote.eligible_amount, discountAmount=quote.discount_amount,
             finalAmount=quote.final_amount, pointsEarned=quote.points_earned,
             pointsRedeemed=quote.points_redeemed, balanceAfter=quote.new_balance,
-            rewardID=quote.reward_id)
+            rewardID=quote.reward_id, transactionDate=recorded_at)
         tx_id = entry.record(db)
         if quote.reward_id is not None:
             redemption = Redemption(transactionID=tx_id, rewardID=quote.reward_id,
                                     pointsUsed=quote.points_redeemed,
-                                    discountAmount=quote.discount_amount)
+                                    discountAmount=quote.discount_amount, redemptionDate=recorded_at)
             redemption.confirmRedemption()
             redemption.record(db)
         # This also updates an existing gross sale if loyalty was recorded after
         # order completion. It never creates a second sale for the same Order ID.
         order_date = db.execute('SELECT orderDate FROM "Order" WHERE orderID=?',
                                 (order_id,)).fetchone()['orderDate']
-        sale_id = post_source_transaction(
-            db, kind='Sale', when=order_date or date.today().isoformat(),
+        sale_id = postTransaction(
+            db, kind='Sale', when=completed_at or order_sale_date(db, order_id, order_date),
             description=f'Completed customer order #{order_id}',
             reference=f'ORDER-{order_id}', amount=quote.final_amount,
             source_type='Order', source_id=order_id, update_existing=True,
@@ -559,12 +595,13 @@ class LoyaltyService:
                 'rewardID': quote.reward_id, 'accounting_transaction_id': sale_id}
 
     def complete_order_with_loyalty(self, employee_id: int, customer_id: int, order_id: int,
-                                    *, reward_id: int | None = None) -> dict:
-        """Deduct stock, complete the order, and post loyalty in ONE transaction."""
+                                    *, reward_id: int | None = None, payment_method: str | None = None,
+                                    expected_amount: float | None = None) -> dict:
+        """Commit stock, loyalty, the net sale, and any payment confirmation together."""
         inventory = InventoryService(self.db_path)
         with transaction(self.db_path) as db:
             _active_employee(db, employee_id)
-            order = db.execute('SELECT customerID,status FROM "Order" WHERE orderID=?',
+            order = db.execute('SELECT customerID,status FROM "Order" WHERE orderID=? AND deletedAt IS NULL',
                                (_ident(order_id, 'Order ID'),)).fetchone()
             if not order or order['status'] != 'Pending':
                 raise LoyaltyError('Only an existing Pending order can be completed.')
@@ -574,11 +611,14 @@ class LoyaltyService:
             self._quote(db, customer_id, order_id, reward_id, None, require_completed=False)
             completed = inventory._complete_order_in_transaction(db, order_id, employee_id)
             recorded = self._record_purchase_in_transaction(db, employee_id, customer_id,
-                                                             order_id, reward_id, None)
+                                                             order_id, reward_id, None,
+                                                             completed_at=completed["completed_at"])
+            if payment_method is not None:
+                Payment(recorded["finalAmount"], payment_method).confirmPayment(db, order_id, expected_amount)
             return {**completed, **recorded}
 
-    def redeem_reward(self, employee_id: int, customer_id: int, order_id: int,
-                      reward_id: int, *, eligible_amount: object | None = None) -> dict:
+    def processRedemption(self, employee_id: int, customer_id: int, order_id: int,
+                          reward_id: int, *, eligible_amount: object | None = None) -> dict:
         """6d Redeem Reward: confirm the purchase with one selected reward.
 
         Delegates to the same atomic transaction path as earning-only orders.

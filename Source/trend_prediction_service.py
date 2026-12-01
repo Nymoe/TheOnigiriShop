@@ -36,7 +36,7 @@ class BusinessData:
         queries = {
             "Sales": '''SELECT substr(orderDate, 1, 10) AS day, COUNT(*) AS amount,
                                MIN(orderDate) AS first_time, MAX(orderDate) AS last_time
-                        FROM "Order" WHERE status='Completed' AND orderDate IS NOT NULL
+                        FROM "Order" WHERE status='Completed' AND orderDate IS NOT NULL AND deletedAt IS NULL
                         GROUP BY substr(orderDate, 1, 10) ORDER BY day''',
             # The original menu-price total remains in Order. A loyalty purchase
             # stores the actual discounted total in LoyaltyTransaction. The
@@ -47,7 +47,7 @@ class BusinessData:
                                    MIN(o.orderDate) AS first_time, MAX(o.orderDate) AS last_time
                             FROM "Order" o
                             LEFT JOIN LoyaltyTransaction lt ON lt.orderID=o.orderID
-                            WHERE o.status='Completed' AND o.orderDate IS NOT NULL
+                            WHERE o.status='Completed' AND o.orderDate IS NOT NULL AND o.deletedAt IS NULL
                               AND o.totalAmount > 0
                             GROUP BY substr(o.orderDate, 1, 10) ORDER BY day''',
         }
@@ -91,6 +91,10 @@ class IngredientData:
                 FROM InventoryTransaction
                 WHERE ingredientID = ? AND transactionType = 'Customer Order'
                   AND quantity < 0 AND transactionDate IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM "Order" o
+                       WHERE o.orderID=InventoryTransaction.customerOrderID AND o.deletedAt IS NOT NULL
+                  )
                 GROUP BY substr(transactionDate, 1, 10)
                 ORDER BY day
             ''', (self.ingredient_id,)).fetchall()
@@ -133,7 +137,16 @@ class TrendPrediction:
         return self.predicted_value
 
 
-def plot_prediction_chart(history, prediction, *, title, ylabel):
+def ingredient_calendar_rate(history):
+    """Recorded use per elapsed calendar day over the latest three usage dates."""
+    recent=history[-TrendPrediction.MIN_OBSERVATIONS:]
+    first=date.fromisoformat(recent[0]['date'])
+    last=date.fromisoformat(recent[-1]['date'])
+    days=(last-first).days+1
+    return sum(entry['value'] for entry in recent)/days,days
+
+
+def display_graph(history, prediction, *, title, ylabel):
     """Open a line chart for historical activity and its next-day estimate.
 
     The rest of the shop works without Matplotlib; charts are an optional desktop
@@ -234,7 +247,7 @@ class TrendPredictingDashboard:
             print('Dates without recorded activity are not assumed to be zero.')
             titles = {'Sales': 'Completed Orders', 'Financial': 'Net Order Revenue'}
             units = {'Sales': 'Number of orders', 'Financial': 'Revenue (CAD)'}
-            plot_prediction_chart(history, prediction,
+            display_graph(history, prediction,
                                   title=titles[prediction.trend_type],
                                   ylabel=units[prediction.trend_type])
 
@@ -290,17 +303,21 @@ class TrendPredictingDashboard:
             daily = prediction.generate_prediction(history)
             print(f'Trend: {prediction.generate_trend(history)}')
             print(f'Next recorded-day estimate: {daily:,.2f} {unit}')
-            print(f'7-day estimate (assuming daily use): {daily * 7:,.2f} {unit}')
-            if daily > 0:
-                print(f'Estimated stock coverage: {stock / daily:.1f} days (assuming daily use)')
-                if stock < daily * 7:
+            rate,days=ingredient_calendar_rate(history)
+            week=rate*7
+            print(f'Recorded use averaged over {days} calendar days: {rate:,.2f} {unit}/day')
+            print(f'7-day estimate at recorded pace: {week:,.2f} {unit}')
+            if rate > 0:
+                print(f'Estimated stock coverage: {stock / rate:.1f} days at recorded pace')
+                if stock < week:
                     print('Recommendation: stock may be insufficient for 7 days; consider replenishment.')
                 elif stock <= reorder:
                     print('Recommendation: current stock is at or below reorder level.')
                 else:
                     print('Stock appears sufficient for 7 days at the estimated rate.')
-            print('Note: the last 3 dates with recorded consumption are used, not a calendar-day average.')
-            plot_prediction_chart(history, prediction,
+            print(f"Rate sample: {history[-3]['date']} to {history[-1]['date']}. "
+                  "Estimates reflect the recorded period; current demand may differ.")
+            display_graph(history, prediction,
                                   title=f"{item['ingredientName']} Consumption",
                                   ylabel=f'{unit} consumed')
             self._pause()

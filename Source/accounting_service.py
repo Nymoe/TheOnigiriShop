@@ -31,7 +31,16 @@ def _positive_id(value: int | str) -> int:
     return result
 
 
-def post_source_transaction(
+def order_sale_date(db: sqlite3.Connection, order_id: int, order_date: str | None) -> str:
+    movement = db.execute(
+        '''SELECT transactionDate FROM InventoryTransaction
+           WHERE customerOrderID=? AND transactionType='Customer Order'
+           ORDER BY transactionID LIMIT 1''', (order_id,),
+    ).fetchone()
+    return (movement and movement['transactionDate']) or order_date or date.today().isoformat()
+
+
+def postTransaction(
     db: sqlite3.Connection, *, kind: str, when: str, description: str,
     reference: str, amount: object, source_type: str, source_id: int,
     update_existing: bool = False,
@@ -82,9 +91,9 @@ def post_source_transaction(
         if update_existing:
             updated = ', updatedAt=CURRENT_TIMESTAMP' if 'updatedAt' in columns else ''
             db.execute(
-                f'UPDATE AccountingTransaction SET "{type_col}"=?, "{date_col}"=?, '
+                f'UPDATE AccountingTransaction SET "{type_col}"=?, '
                 f'description=?, reference=?, amount=?{updated} WHERE transactionID=?',
-                (*values, existing['transactionID']),
+                (values[0], *values[2:], existing['transactionID']),
             )
         return int(existing['transactionID'])
     return int(db.execute(
@@ -269,7 +278,7 @@ class AccountingLedger:
                 date.fromisoformat(end_date)
             except ValueError as exc:
                 raise AccountingError("End date must use YYYY-MM-DD format.") from exc
-            clauses.append(f'"{self.date_column}" <= ?')
+            clauses.append(f'substr("{self.date_column}", 1, 10) <= ?')
             args.append(end_date)
         if start_date and end_date and start_date > end_date:
             raise AccountingError("Start date cannot be after end date.")
@@ -296,7 +305,7 @@ class AccountingLedger:
             SELECT o.orderID, o.orderDate, o.totalAmount,
                    COALESCE(lt.finalAmount, o.totalAmount) AS paidAmount
               FROM "Order" o LEFT JOIN LoyaltyTransaction lt ON lt.orderID=o.orderID
-             WHERE o.status='Completed' AND o.totalAmount IS NOT NULL
+             WHERE o.status='Completed' AND o.deletedAt IS NULL AND o.totalAmount IS NOT NULL
                AND COALESCE(lt.finalAmount, o.totalAmount) > 0
                AND EXISTS (SELECT 1 FROM OrderRecipe r WHERE r.orderID=o.orderID)
                AND NOT EXISTS (SELECT 1 FROM AccountingTransaction a
@@ -332,7 +341,7 @@ class AccountingLedger:
                 SELECT o.orderID, o.orderDate, o.totalAmount,
                        COALESCE(lt.finalAmount, o.totalAmount) AS paidAmount
                   FROM "Order" o LEFT JOIN LoyaltyTransaction lt ON lt.orderID=o.orderID
-                 WHERE o.status='Completed' AND o.totalAmount IS NOT NULL
+                 WHERE o.status='Completed' AND o.deletedAt IS NULL AND o.totalAmount IS NOT NULL
                    AND COALESCE(lt.finalAmount, o.totalAmount) > 0
                    AND EXISTS (SELECT 1 FROM OrderRecipe r WHERE r.orderID=o.orderID)
                  ORDER BY o.orderID
@@ -343,8 +352,8 @@ class AccountingLedger:
                 if db.execute('SELECT 1 FROM AccountingTransaction WHERE sourceType=? AND sourceID=?',
                               ('Order', order['orderID'])).fetchone():
                     continue
-                if post_source_transaction(
-                    db, kind='Sale', when=order['orderDate'] or date.today().isoformat(),
+                if postTransaction(
+                    db, kind='Sale', when=order_sale_date(db,order['orderID'],order['orderDate']),
                     description=f"Completed customer order #{order['orderID']}",
                     reference=f"ORDER-{order['orderID']}", amount=order['paidAmount'],
                     source_type='Order', source_id=order['orderID'],
@@ -403,8 +412,7 @@ class AccountingLedger:
 
     def reconcile(self) -> bool:
         """Check saved entries and flag duplicate non-empty references for owner review."""
-        self.reconcile_with_report()
-        return True
+        return self.reconcile_with_report()["flaggedCount"] == 0
 
     def reconcile_with_report(self) -> dict:
         """Reconcile and return what changed, without changing the existing bool API."""

@@ -33,7 +33,7 @@ class ImprovementsSixServiceTests(unittest.TestCase):
     def order(self,stamp):
         with patch('inventory_service._date_today',return_value='2026-11-18'),patch('inventory_service._today',return_value=stamp if stamp!='not-a-date' else '2026-11-18T12:00:00'):
             oid=self.shop.create_customer_order({self.rid:1},self.owner,self.cid)
-            self.shop.complete_customer_order(oid,self.owner)
+            self.shop.completeOrder(oid,self.owner)
         with transaction(self.path) as db:db.execute('UPDATE "Order" SET orderDate=? WHERE orderID=?',(stamp,oid))
         return oid
 
@@ -75,7 +75,7 @@ class ImprovementsSixServiceTests(unittest.TestCase):
 
     def test_supplier_edit_preserves_identity_catalogue_and_history(self):
         sid=self.shop.add_supplier('Market','old@example.test')
-        po=self.shop.create_purchase_order({self.iid:5},supplier_id=sid)
+        po=self.shop.create_purchase_order({self.iid:5},user_id=self.owner,supplier_id=sid)
         self.shop.update_supplier(sid,'New Market','new@example.test',user_id=self.owner)
         with closing(connect(self.path)) as db:
             self.assertEqual(db.execute('SELECT supplierID FROM InventoryOrder WHERE inventoryOrderID=?',(po,)).fetchone()[0],sid)
@@ -167,11 +167,11 @@ class ImprovementsSixGuiTests(unittest.TestCase):
 
     def test_feedback_and_discrepancy_actions_require_eligible_rows(self):
         customer=self.app.svc.create_user('Customer','customer','CustomerPassword123!','Customer')
-        feedback=self.app.feedback.submit_feedback(customer,'Good food',5)
+        feedback=self.app.feedback.submitFeedback(customer,'Good food',5)
         self.app.show_page('Feedback');self.app.update()
         button=self.button('Mark Reviewed');self.assertEqual(button.cget('state'),'disabled')
         self.select(self.app.data_tree,feedback.feedbackID);self.assertEqual(button.cget('state'),'normal')
-        self.app.feedback.review_feedback(self.owner,feedback.feedbackID)
+        self.app.feedback.reviewFeedback(self.owner,feedback.feedbackID)
         self.app.show_page('Feedback');self.app.update();self.select(self.app.data_tree,feedback.feedbackID)
         self.assertEqual(self.button('Mark Reviewed').cget('state'),'disabled')
         rows=[{'discrepancyID':1,'status':'Flagged'}]
@@ -225,9 +225,10 @@ class ImprovementsSixGuiTests(unittest.TestCase):
         self.app.geometry('820x550');self.app.show_page('Dashboard');self.app.update()
         self.app.nav_canvas.yview_moveto(0)
         self.app.show_page('Payroll');self.app.update()
-        target=self.app.nav_buttons['Payroll'];canvas=self.app.nav_canvas
-        self.assertGreaterEqual(target.winfo_y(),canvas.canvasy(0)-1)
-        self.assertLessEqual(target.winfo_y()+target.winfo_height(),canvas.canvasy(0)+canvas.winfo_height()+1)
+        canvas=self.app.nav_canvas
+        target=canvas.row_top('Payroll')
+        self.assertGreaterEqual(target,canvas.canvasy(0)-1)
+        self.assertLessEqual(target+canvas.row_height,canvas.canvasy(0)+canvas.winfo_height()+1)
 
     def test_accessibility_scale_is_saved_without_cumulative_growth(self):
         self.app.show_page('Inventory');self.app.update()

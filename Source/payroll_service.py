@@ -11,8 +11,8 @@ from pathlib import Path
 import sqlite3
 
 from inventory_db import connect, initialize, transaction
-from payroll import Employee, Payroll, PayrollEntry, PayrollError
-from accounting_service import post_source_transaction
+from payroll import Employee, Payroll, PayrollEntry, PayrollError, PayStub
+from accounting_service import postTransaction
 
 
 def _ident(value: object, label: str) -> int:
@@ -92,6 +92,15 @@ def _clear_calculation(db: sqlite3.Connection, payroll_id: int) -> None:
     """Changed hours or rates make earlier results stale: recalculate before approving."""
     db.execute('UPDATE PayrollEntry SET deductions=NULL, netPay=NULL WHERE payrollID=?', (payroll_id,))
     db.execute('UPDATE Payroll SET totalAmount=0 WHERE payrollID=?', (payroll_id,))
+
+
+def issue_pay_stubs(db: sqlite3.Connection, payroll_id: int, *, issued_date: str | None = None) -> list[str]:
+    payroll = _load(db, payroll_id)
+    names = {i: e.name for i, e in _employees(db, active_only=False).items()}
+    contents = payroll.generatePayStubs(names)
+    day = issued_date or date.today().isoformat()
+    return [PayStub(day, entry.netPay).generate(db, entry.entryID, text)
+            for entry, text in zip(payroll.entries, contents, strict=True)]
 
 
 class PayrollService:
@@ -224,7 +233,7 @@ class PayrollService:
             _save_calculation(db, payroll)
             return payroll
 
-    def approve(self, actor_id: int, payroll_id: int) -> Payroll:
+    def approvePayroll(self, actor_id: int, payroll_id: int) -> Payroll:
         """Step 7: Payroll.approve() records the approving Owner."""
         with transaction(self.db_path) as db:
             owner_id = _owner_id(db, actor_id)
@@ -235,15 +244,10 @@ class PayrollService:
             return payroll
 
     def pay_stubs(self, actor_id: int, payroll_id: int) -> list[str]:
-        """Step 8: Payroll.generatePayStubs()."""
-        db = connect(self.db_path)
-        try:
+        """Issue each approved payroll entry once and return the saved stubs."""
+        with transaction(self.db_path) as db:
             _owner_id(db, actor_id)
-            # Include disabled employees so stubs for past payrolls still show names.
-            names = {i: e.name for i, e in _employees(db, active_only=False).items()}
-            return _load(db, payroll_id).generatePayStubs(names)
-        finally:
-            db.close()
+            return issue_pay_stubs(db, payroll_id)
 
     def record_expense(self, actor_id: int, payroll_id: int, today: object | None = None) -> int:
         """Steps 9-10: Payroll.recordExpense(). Marking the payroll Paid and posting
@@ -252,7 +256,7 @@ class PayrollService:
             _owner_id(db, actor_id)
             payroll = _load(db, payroll_id)
             expense = payroll.recordExpense(today or date.today())
-            transaction_id = post_source_transaction(
+            transaction_id = postTransaction(
                 db, kind=expense.type, when=expense.date,
                 description=expense.description, reference=expense.reference,
                 amount=expense.amount, source_type='Payroll', source_id=payroll_id,

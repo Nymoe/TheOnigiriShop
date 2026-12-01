@@ -16,7 +16,7 @@ from inventory_service import InventoryService
 from loyalty_service import LoyaltyService
 from trend_prediction_service import (
     BusinessData, IngredientData, TrendPrediction, TrendPredictingDashboard,
-    plot_prediction_chart,
+    display_graph,
 )
 
 
@@ -36,15 +36,35 @@ class TrendDashboardTests(unittest.TestCase):
         with patch('inventory_service._today', return_value=recorded_date + 'T12:00:00'), \
              patch('inventory_service._date_today', return_value=recorded_date):
             order = self.shop.create_customer_order({self.recipe: servings}, self.owner)
-            self.shop.complete_customer_order(order, self.owner)
+            self.shop.completeOrder(order, self.owner)
         return order
 
     def test_pending_and_manual_stock_movements_do_not_count_as_sales_or_consumption(self):
         self.shop.create_customer_order({self.recipe: 2}, self.owner)
-        self.shop.adjust_stock(self.rice, 'remove', 10, self.owner, 'Spoiled')
+        self.shop.updateQuantity(self.rice, 'remove', 10, self.owner, 'Spoiled')
         self.assertEqual(BusinessData('Sales', self.path).retrieve_data(), [])
         self.assertEqual(BusinessData('Financial', self.path).retrieve_data(), [])
         self.assertEqual(IngredientData(self.rice, self.path).retrieve_data(), [])
+
+    def test_deleted_order_reserves_id_and_excludes_usage_from_forecasts(self):
+        from accounting_service import AccountingLedger
+        from inventory_service import InventoryError
+
+        order = self.create_order('2026-10-19', servings=3)
+        stock = self.shop.inventory()[0]['quantityOnHand']
+        ledger = AccountingLedger(self.path)
+        entries = ledger.getTransactions()
+        employee = self.shop.create_user('Employee', 'employee', 'test-password', 'Employee')
+        with self.assertRaises(InventoryError):
+            self.shop.delete_customer_order(order, employee)
+        self.shop.delete_customer_order(order, self.owner)
+        self.assertEqual(self.shop.customer_orders(), [])
+        self.assertEqual(self.shop.inventory()[0]['quantityOnHand'], stock)
+        self.assertEqual(ledger.getTransactions(), entries)
+        for data in (BusinessData('Sales', self.path), BusinessData('Financial', self.path),
+                     IngredientData(self.rice, self.path)):
+            self.assertEqual(data.retrieve_data(), [])
+        self.assertGreater(self.shop.create_customer_order({self.recipe: 1}, self.owner), order)
 
     def test_completed_orders_aggregate_by_date_and_forecast_three_recorded_days(self):
         self.create_order('2026-10-19', servings=1)
@@ -75,7 +95,7 @@ class TrendDashboardTests(unittest.TestCase):
             earning = self.shop.create_customer_order({self.recipe: 2}, self.owner, customer_id)
             loyalty.complete_order_with_loyalty(self.owner, customer_id, earning)
         order = self.shop.create_customer_order({self.recipe: 1}, self.owner, customer_id)
-        self.shop.complete_customer_order(order, self.owner)
+        self.shop.completeOrder(order, self.owner)
         loyalty.process_eligible_purchase(self.owner, customer_id, order, reward_id=reward)
         with closing(connect(self.path)) as db, db:
             db.execute('UPDATE "Order" SET orderDate=? WHERE orderID=?',
@@ -125,7 +145,7 @@ class TrendDashboardTests(unittest.TestCase):
         for day in ('2026-10-19', '2026-10-20', '2026-10-21'):
             self.create_order(day)
         with patch('builtins.input', side_effect=['3', 'y', '', '0']), \
-             patch('trend_prediction_service.plot_prediction_chart') as graph, \
+             patch('trend_prediction_service.display_graph') as graph, \
              redirect_stdout(StringIO()) as output:
             TrendPredictingDashboard(self.path).run()
         self.assertIn('10.00 CAD in net order revenue', output.getvalue())
@@ -137,22 +157,22 @@ class TrendDashboardTests(unittest.TestCase):
         for day in ('2026-10-19', '2026-10-20', '2026-10-21'):
             self.create_order(day)
         with patch('builtins.input', side_effect=['1', 'y', '', '0']), \
-             patch('trend_prediction_service.plot_prediction_chart') as graph, \
+             patch('trend_prediction_service.display_graph') as graph, \
              redirect_stdout(StringIO()):
             TrendPredictingDashboard(self.path).run()
         self.assertEqual(graph.call_count, 1)
         self.assertEqual(graph.call_args.kwargs['title'], 'Completed Orders')
 
     def test_inventory_screen_calculates_coverage_and_pauses(self):
-        for day, servings in (('2026-10-19', 1), ('2026-10-20', 2), ('2026-10-21', 3)):
+        for day, servings in (('2026-10-19', 1), ('2026-10-20', 2), ('2026-10-24', 3)):
             self.create_order(day, servings)
         with patch('builtins.input', side_effect=['2', '1', '', '', '0']), \
-             patch('trend_prediction_service.plot_prediction_chart') as graph, \
+             patch('trend_prediction_service.display_graph') as graph, \
              redirect_stdout(StringIO()) as output:
             TrendPredictingDashboard(self.path).run()
         self.assertIn('Next recorded-day estimate: 40.00 g', output.getvalue())
-        self.assertIn('7-day estimate (assuming daily use): 280.00 g', output.getvalue())
-        self.assertIn('Estimated stock coverage: 47.0 days', output.getvalue())
+        self.assertIn('7-day estimate at recorded pace: 140.00 g', output.getvalue())
+        self.assertIn('Estimated stock coverage: 94.0 days', output.getvalue())
         self.assertEqual(graph.call_count, 1)
         self.assertEqual(graph.call_args.kwargs['ylabel'], 'g consumed')
 
@@ -164,7 +184,7 @@ class TrendDashboardTests(unittest.TestCase):
         prediction.generate_prediction(history)
         with patch.dict(sys.modules, {'matplotlib': None, 'matplotlib.pyplot': None,
                                       'matplotlib.dates': None}), redirect_stdout(StringIO()) as output:
-            shown = plot_prediction_chart(history, prediction,
+            shown = display_graph(history, prediction,
                                           title='Completed Orders', ylabel='Number of orders')
         self.assertFalse(shown)
         self.assertIn('pip install matplotlib', output.getvalue())
@@ -182,7 +202,7 @@ class TrendDashboardTests(unittest.TestCase):
         with patch.object(plt, 'get_backend', return_value='TkAgg'), \
              patch.object(plt, 'show') as show, patch.object(plt, 'close') as close, \
              redirect_stdout(StringIO()):
-            shown = plot_prediction_chart(history, prediction,
+            shown = display_graph(history, prediction,
                                           title='Completed Orders', ylabel='Number of orders')
         self.assertTrue(shown)
         show.assert_called_once_with(block=True)

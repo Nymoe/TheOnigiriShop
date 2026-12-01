@@ -32,10 +32,11 @@ class ImprovementsTests(unittest.TestCase):
         for theme in ('Classic','Sage','Ocean','Midnight'):
             self.app._use_theme(theme)
             self.app.show_page('Dashboard');self.app.update()
-            button=self.app.nav_buttons['Dashboard']
-            self.assertEqual(button.cget('anchor'),'w')
-            self.assertEqual(button.pack_info()['padx'],0)
-            self.assertNotIn('My profile',self.app.nav_buttons)
+            canvas=self.app.nav_canvas
+            label=canvas.labels['Dashboard']
+            self.assertEqual(canvas.itemcget(label,'anchor'),'w')
+            self.assertEqual(canvas.coords(label)[0],17)
+            self.assertNotIn('My profile',canvas.labels)
             self.assertIn('EST',self.app.clock_label.cget('text'))
         bar=AutoScrollbar(self.app,orient='vertical');bar.pack(side='right')
         bar.set('0','1');self.app.update()
@@ -104,7 +105,7 @@ class ImprovementsTests(unittest.TestCase):
                 self.app.svc.set_recipe_ingredient(rid,rice,1)
             with patch('inventory_service._today',return_value=day+'T12:00:00'),patch('inventory_service._date_today',return_value=day):
                 oid=self.app.svc.create_customer_order({rid:1},self.owner)
-                self.app.svc.complete_customer_order(oid,self.owner)
+                self.app.svc.completeOrder(oid,self.owner)
         self.app._use_theme('Midnight');self.app.show_page('Trends');self.app.update()
         before=self.app.db_path.read_bytes()
         self.app.trend_show('Sales');self.app.update()
@@ -134,12 +135,12 @@ class ImprovementsTests(unittest.TestCase):
 
     def test_navigation_reuses_shell_and_feedback_badge_and_user_status(self):
         uid=self.app.svc.create_user('Customer','customer','customer-password','Customer')
-        self.app.feedback.submit_feedback(uid,'Test feedback',5)
+        self.app.feedback.submitFeedback(uid,'Test feedback',5)
         self.app.show_page('Dashboard');self.app.update()
-        shell=self.app.nav_buttons['Dashboard']
+        shell=self.app.nav_canvas
         self.assertIn('1 Awaiting',self.app.feedback_badge.cget('text'))
         self.app.show_page('Inventory');self.app.update()
-        self.assertIs(self.app.nav_buttons['Dashboard'],shell)
+        self.assertIs(self.app.nav_canvas,shell)
         self.app.users.set_active(self.owner,uid,False)
         self.assertEqual(next(r for r in self.app.users.list_accounts(self.owner) if r['userID']==uid)['status'],'Inactive')
 
@@ -155,7 +156,7 @@ class ImprovementsTests(unittest.TestCase):
         summary,lines,invoices=DetailService(self.app.db_path).purchase(po)
         self.assertEqual(summary['estimatedCost'],40)
         self.assertEqual(summary['supplier'],'Supplier')
-        self.assertEqual(DetailService(self.app.db_path).supplier(supplier)[0]['totalPOs'],1)
+        self.assertEqual(DetailService(self.app.db_path).getDetails(supplier)[0]['totalPOs'],1)
         self.assertEqual(self.app.svc.inventory()[0]['quantityOnHand'],5)
         with patch.object(self.app,'ask',side_effect=[{'order':f'{po}: Confirmed'},
             {str(rice):'5','amount':'10','reference':'INV'}]):
@@ -177,7 +178,7 @@ class ImprovementsTests(unittest.TestCase):
         iid=self.app.svc.add_ingredient('Rice','g',20,1,self.owner)
         rid=self.app.svc.add_recipe('Rice ball',5);self.app.svc.set_recipe_ingredient(rid,iid,1)
         oid=self.app.svc.create_customer_order({rid:1},self.owner)
-        self.app.svc.complete_customer_order(oid,self.owner)
+        self.app.svc.completeOrder(oid,self.owner)
         with transaction(self.app.db_path) as db:db.execute("DELETE FROM AccountingTransaction WHERE sourceType='Order'")
         for amount in (5,6):self.app.accounting.addTransaction(AccountingTransaction(None,'Sale','2026-10-01','Sample','DUP',amount))
         self.app.show_page('Accounting')
@@ -250,11 +251,13 @@ class ImprovementsTests(unittest.TestCase):
     def test_hover_feedback_scrollbar_grid_and_column_resize(self):
         for i in range(15):self.app.svc.add_ingredient(f'Ingredient {i}','g',10,1,self.owner)
         self.app.geometry('820x600');self.app.show_page('Inventory');self.app.update()
-        button=self.app.nav_buttons['Inventory'];before=button.cget('bg')
-        button.event_generate('<Enter>');self.app.update()
-        self.assertNotEqual(button.cget('bg'),before)
-        button.event_generate('<Leave>');self.app.update()
-        self.assertEqual(button.cget('bg'),before)
+        nav=self.app.nav_canvas
+        nav.reveal('Orders')
+        nav.event_generate('<Motion>',x=25,y=round(nav.row_top('Orders')-nav.canvasy(0)+6))
+        self.app.update()
+        self.assertEqual(nav._hover,'Orders')
+        nav.event_generate('<Leave>');self.app.update()
+        self.assertIsNone(nav._hover)
         tree=self.app.data_tree
         self.assertEqual(tree.grid_info()['row'],0)
         bars=[w for w in tree.master.winfo_children() if isinstance(w,AutoScrollbar)]

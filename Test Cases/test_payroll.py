@@ -130,7 +130,7 @@ class PayrollServiceTests(unittest.TestCase):
                          lambda: self.pay.payrolls(actor),
                          lambda: self.pay.enter_hours(actor, payroll_id, self.ana, 1),
                          lambda: self.pay.calculate(actor, payroll_id),
-                         lambda: self.pay.approve(actor, payroll_id),
+                         lambda: self.pay.approvePayroll(actor, payroll_id),
                          lambda: self.pay.record_expense(actor, payroll_id)):
                 with self.subTest(actor=actor), self.assertRaises(PayrollError):
                     call()
@@ -140,7 +140,7 @@ class PayrollServiceTests(unittest.TestCase):
         self.assertEqual(self.pay.check_hours(self.owner, payroll_id), [])
         payroll = self.pay.calculate(self.owner, payroll_id)
         self.assertEqual(payroll.totalAmount, 1750.0 + 720.0)
-        self.pay.approve(self.owner, payroll_id)
+        self.pay.approvePayroll(self.owner, payroll_id)
         self.assertEqual(len(self.pay.pay_stubs(self.owner, payroll_id)), 2)
         transaction_id = self.pay.record_expense(self.owner, payroll_id, '2026-10-30')
         with closing(connect(self.path)) as db, db:
@@ -177,24 +177,24 @@ class PayrollServiceTests(unittest.TestCase):
         self.pay.calculate(self.owner, payroll_id)
         self.pay.enter_hours(self.owner, payroll_id, self.ben, 41)
         with self.assertRaises(PayrollError):
-            self.pay.approve(self.owner, payroll_id)
+            self.pay.approvePayroll(self.owner, payroll_id)
         self.pay.calculate(self.owner, payroll_id)
         self.pay.set_hourly_rate(self.owner, self.ana, 21)
         with self.assertRaises(PayrollError):
-            self.pay.approve(self.owner, payroll_id)
+            self.pay.approvePayroll(self.owner, payroll_id)
         self.pay.calculate(self.owner, payroll_id)
-        self.pay.approve(self.owner, payroll_id)
+        self.pay.approvePayroll(self.owner, payroll_id)
 
     def test_approved_and_paid_payrolls_cannot_change(self):
         payroll_id = self._ready_payroll()
         self.pay.calculate(self.owner, payroll_id)
-        self.pay.approve(self.owner, payroll_id)
+        self.pay.approvePayroll(self.owner, payroll_id)
         self.pay.set_hourly_rate(self.owner, self.ana, 30)  # does not alter the approved amounts
         self.assertEqual(self.pay.get_payroll(self.owner, payroll_id).totalAmount, 2470.0)
         for call in (lambda: self.pay.enter_hours(self.owner, payroll_id, self.ana, 1),
                      lambda: self.pay.remove_employee(self.owner, payroll_id, self.ana),
                      lambda: self.pay.calculate(self.owner, payroll_id),
-                     lambda: self.pay.approve(self.owner, payroll_id)):
+                     lambda: self.pay.approvePayroll(self.owner, payroll_id)):
             with self.assertRaises(PayrollError):
                 call()
         self.pay.record_expense(self.owner, payroll_id)
@@ -210,7 +210,7 @@ class PayrollServiceTests(unittest.TestCase):
     def test_failed_expense_save_rolls_back_everything(self):
         payroll_id = self._ready_payroll()
         self.pay.calculate(self.owner, payroll_id)
-        self.pay.approve(self.owner, payroll_id)
+        self.pay.approvePayroll(self.owner, payroll_id)
         with closing(connect(self.path)) as db, db:
             db.execute('''CREATE TRIGGER fail_paid BEFORE UPDATE OF status ON Payroll
                           WHEN NEW.status='Paid' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END''')

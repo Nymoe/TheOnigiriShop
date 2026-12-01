@@ -92,7 +92,7 @@ class DemoToolsTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db, db:
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute('SELECT * FROM OtherModule')
-        self.svc.adjust_stock(next(i['ingredientID'] for i in self.svc.inventory()
+        self.svc.updateQuantity(next(i['ingredientID'] for i in self.svc.inventory()
                                    if i['ingredientName'] == 'Sushi Rice'), 'add', 12, self.owner_id)
         pre_restore = self._counts()
         safety_backup = restore_database(self.svc, self.owner_id, first_backup)

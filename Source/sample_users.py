@@ -20,9 +20,9 @@ from profile_service import _validate_dob, _validate_name, _validate_phone
 
 # Fictional accounts from the supplied sample-user ZIP. For DEMOS ONLY.
 DEMO_PASSWORDS = {
-    "Owner": "OwnerDemo!2026",
-    "Employee": "StaffDemo!2026",
-    "Customer": "CustomerDemo!2026",
+    "Owner": "test1234",
+    "Employee": "test1234",
+    "Customer": "test1234",
 }
 
 # username, name, role, email, phoneNumber, dateOfBirth

@@ -53,9 +53,9 @@ class ManageUsersTests(unittest.TestCase):
                                               'Customer', email=' jane@example.com ',
                                               phone_number=' 514-555-0123 ',
                                               date_of_birth='2001-04-15')
-        self.assertEqual(self.profiles.view_profile(created).name, 'Jane Test')
-        self.assertEqual(self.profiles.view_profile(created).phone_number, '514-555-0123')
-        self.assertEqual(self.profiles.view_profile(created).date_of_birth.isoformat(), '2001-04-15')
+        self.assertEqual(self.profiles.viewProfile(created).name, 'Jane Test')
+        self.assertEqual(self.profiles.viewProfile(created).phone_number, '514-555-0123')
+        self.assertEqual(self.profiles.viewProfile(created).date_of_birth.isoformat(), '2001-04-15')
         self.assertEqual(self.manager.get_account(self.owner, created)['email'], 'jane@example.com')
         self.assertEqual(self.inventory.login('jane', 'password123')['role'], 'Customer')
         with closing(connect(self.path)) as db, db:
@@ -66,8 +66,8 @@ class ManageUsersTests(unittest.TestCase):
     def test_new_user_contact_details_are_optional_and_invalid_values_are_rejected(self):
         created = self.manager.create_account(self.owner, 'No Email', 'no-email', 'password123')
         self.assertIsNone(self.manager.get_account(self.owner, created)['email'])
-        self.assertIsNone(self.profiles.view_profile(created).phone_number)
-        self.assertIsNone(self.profiles.view_profile(created).date_of_birth)
+        self.assertIsNone(self.profiles.viewProfile(created).phone_number)
+        self.assertIsNone(self.profiles.viewProfile(created).date_of_birth)
         for invalid_email in ('not-an-email', 'person@invalid', 'with space@example.com'):
             with self.subTest(email=invalid_email), self.assertRaisesRegex(InventoryError, 'valid email'):
                 self.manager.create_account(self.owner, 'Invalid Email', 'bad-email',
@@ -83,7 +83,7 @@ class ManageUsersTests(unittest.TestCase):
         self.assertEqual(len(self.manager.list_accounts(self.owner)), 4)
 
     def test_edit_existing_user_and_profile_remain_synced(self):
-        profile_before = self.profiles.view_profile(self.employee)
+        profile_before = self.profiles.viewProfile(self.employee)
         account = self.manager.edit_account(self.owner, self.employee, {
             'name': 'Edited Employee', 'username': 'new-employee',
             'phoneNumber': '514-555-0123', 'dateOfBirth': '2000-02-29',
@@ -92,7 +92,7 @@ class ManageUsersTests(unittest.TestCase):
         self.assertEqual(account['name'], 'Edited Employee')
         self.assertEqual(account['username'], 'new-employee')
         self.assertEqual(account['email'], 'employee@example.com')
-        p = self.profiles.view_profile(self.employee)
+        p = self.profiles.viewProfile(self.employee)
         self.assertEqual(p.name, 'Edited Employee')
         self.assertEqual(p.phone_number, '514-555-0123')
         self.assertEqual(p.date_of_birth.isoformat(), '2000-02-29')
@@ -103,7 +103,7 @@ class ManageUsersTests(unittest.TestCase):
             self.inventory.login('employee', 'employee-password')
 
     def test_invalid_update_and_username_conflict_roll_back_all_fields(self):
-        original = self.profiles.view_profile(self.employee)
+        original = self.profiles.viewProfile(self.employee)
         for changes in ({'name': 'Oops', 'phoneNumber': 'INVALID'},
                         {'name': 'Oops', 'username': 'CUSTOMER'},
                         {'dateOfBirth': '2100-01-01'},
@@ -112,13 +112,13 @@ class ManageUsersTests(unittest.TestCase):
                         {'email': 'bad-email'}):
             with self.subTest(changes=changes), self.assertRaises((ProfileError, InventoryError)):
                 self.manager.edit_account(self.owner, self.employee, changes)
-            self.assertEqual(self.profiles.view_profile(self.employee), original)
+            self.assertEqual(self.profiles.viewProfile(self.employee), original)
 
     def test_change_role_updates_subtype_but_keeps_same_profile(self):
-        p = self.profiles.view_profile(self.employee)
+        p = self.profiles.viewProfile(self.employee)
         self.manager.change_role(self.owner, self.employee, 'Customer')
         self.assertEqual(self.inventory.login('employee', 'employee-password')['role'], 'Customer')
-        self.assertEqual(self.profiles.view_profile(self.employee).profile_id, p.profile_id)
+        self.assertEqual(self.profiles.viewProfile(self.employee).profile_id, p.profile_id)
         with closing(connect(self.path)) as db, db:
             self.assertFalse(db.execute('SELECT 1 FROM Employee WHERE userID=?', (self.employee,)).fetchone())
             self.assertTrue(db.execute('SELECT 1 FROM Customer WHERE userID=?', (self.employee,)).fetchone())
@@ -149,12 +149,12 @@ class ManageUsersTests(unittest.TestCase):
             self.manager.list_accounts(new_owner)
 
     def test_reset_password_does_not_change_username_role_or_profile(self):
-        before = self.profiles.view_profile(self.employee)
+        before = self.profiles.viewProfile(self.employee)
         self.manager.reset_password(self.owner, self.employee, 'replacement-password')
         with self.assertRaises(InventoryError):
             self.inventory.login('employee', 'employee-password')
         self.assertEqual(self.inventory.login('employee', 'replacement-password')['role'], 'Employee')
-        self.assertEqual(self.profiles.view_profile(self.employee), before)
+        self.assertEqual(self.profiles.viewProfile(self.employee), before)
         with self.assertRaises(InventoryError):
             self.manager.reset_password(self.owner, self.employee, 'short')
         self.assertEqual(self.inventory.login('employee', 'replacement-password')['role'], 'Employee')
@@ -168,7 +168,7 @@ class ManageUsersTests(unittest.TestCase):
             self.inventory.login('employee', 'wrong-password')
         with self.assertRaisesRegex(InventoryError, 'Invalid username or password'):
             self.inventory.login('missing-user', 'employee-password')
-        self.assertEqual(self.profiles.view_profile(self.employee).name, 'Employee One')
+        self.assertEqual(self.profiles.viewProfile(self.employee).name, 'Employee One')
         with closing(connect(self.path)) as db, db:
             self.assertTrue(db.execute('SELECT 1 FROM InventoryTransaction WHERE userID=?', (self.employee,)).fetchone())
         with self.assertRaises(InventoryError):
@@ -209,7 +209,7 @@ class ManageUsersTests(unittest.TestCase):
              patch('builtins.input', side_effect=['Changed in CLI', '', '', '', '']), \
              patch('inventory_cli.confirm', return_value=True):
             employees_menu(self.inventory, user)
-        self.assertEqual(self.profiles.view_profile(self.employee).name, 'Changed in CLI')
+        self.assertEqual(self.profiles.viewProfile(self.employee).name, 'Changed in CLI')
 
     def test_cli_owner_can_add_all_profile_details_while_creating_user(self):
         from inventory_cli import employees_menu
@@ -223,9 +223,9 @@ class ManageUsersTests(unittest.TestCase):
                        if a['username'] == 'email-employee')
         self.assertEqual(self.manager.get_account(self.owner, created['userID'])['email'],
                          'staff@example.com')
-        self.assertEqual(self.profiles.view_profile(created['userID']).phone_number,
+        self.assertEqual(self.profiles.viewProfile(created['userID']).phone_number,
                          '514-555-0188')
-        self.assertEqual(self.profiles.view_profile(created['userID']).date_of_birth.isoformat(),
+        self.assertEqual(self.profiles.viewProfile(created['userID']).date_of_birth.isoformat(),
                          '2000-01-20')
 
     def test_cli_owner_menu_unauthorized_direct_call(self):

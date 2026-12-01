@@ -6,7 +6,8 @@ from getpass import getpass
 from datetime import date
 import sqlite3
 
-from inventory_service import InventoryError, InventoryService, InsufficientStockError
+from inventory_service import (InventoryError, InventoryService, InsufficientStockError,
+                               NO_PAYMENT_DUE, PAYMENT_METHODS)
 from demo_tools import (backup_database, list_backups, reset_database, restore_database,
                         populate_trend_history, populate_accounting_activity,
                         populate_payroll_activity)
@@ -157,7 +158,7 @@ def adjustment(svc: InventoryService, user: dict) -> None:
     accounting_amount = optional_cad_amount('Adjustment value in CAD (blank if unknown)')
     word = "add" if action == "a" else "remove"
     if confirm(f"Confirm: {word} {qty:g} from ingredient #{item_id}?"):
-        new_level = svc.adjust_stock(item_id, word, qty, user["userID"], notes,
+        new_level = svc.updateQuantity(item_id, word, qty, user["userID"], notes,
                                      accounting_amount=accounting_amount)
         print(f"  Saved. New stock level: {new_level:g}.")
         if accounting_amount is not None:
@@ -213,11 +214,12 @@ def delivery(svc: InventoryService, user: dict) -> None:
     if not items:
         print("  No items selected. Nothing saved.")
         return
-    print('  Supplier costs are not stored in ingredient quantities or purchase orders.')
-    print('  Enter an invoice amount to also record a financial Purchase in the Accounting Ledger.')
+    print('  Enter the invoice amount to record a validated invoice and corresponding accounting Purchase.')
     purchase_amount = optional_cad_amount('Supplier invoice amount in CAD (blank if not available)')
     invoice_reference = (prompt('Supplier invoice/reference (blank = generated reference)')
                          if purchase_amount is not None else '')
+    invoice_date = (prompt('Invoice date (YYYY-MM-DD, blank = today)')
+                    if purchase_amount is not None else '')
     print("  Receiving:", ", ".join(f"#{key}: +{qty:g}" for key, qty in items.items()))
     if purchase_amount is not None:
         print(f'  Accounting Purchase: ${purchase_amount:,.2f} CAD' +
@@ -225,18 +227,21 @@ def delivery(svc: InventoryService, user: dict) -> None:
     if confirm("Confirm receipt?"):
         accounting_id = svc.receive_delivery(items, user["userID"], supplier_id, po_id,
                                              purchase_amount=purchase_amount,
-                                             invoice_reference=invoice_reference)
+                                             invoice_reference=invoice_reference, invoice_date=invoice_date)
         print("  Delivery recorded. Inventory updated.")
         if accounting_id is not None:
             print(f'  Purchase posted to Accounting Ledger as transaction #{accounting_id}.')
         else:
-            print('  No financial Purchase posted because no invoice amount was entered. '
-                  'Record the invoice later in Accounting option 3 when its value is known.')
+            print('  No invoice or financial Purchase was recorded because no invoice amount was entered.')
         inventory_view(svc)
 
 
-def show_recipes(svc: InventoryService) -> None:
-    table(svc.recipes(), [("recipeID", "ID"), ("name", "Recipe"), ("price", "Price")])
+def show_recipes(svc: InventoryService, *, available_only: bool = False) -> None:
+    rows = svc.recipes(available_only=available_only)
+    for row in rows:
+        row['availability'] = 'Available' if row['isAvailable'] else 'Unavailable'
+    table(rows, [("recipeID", "ID"), ("name", "Recipe"), ("price", "Price"),
+                 ("availability", "Menu status")])
 
 
 def edit_recipe(svc: InventoryService) -> None:
@@ -271,16 +276,23 @@ def show_recipe_details(svc: InventoryService, recipe_id: int) -> None:
            ("quantityOnHand", "Available")])
 
 
-def recipes_menu(svc: InventoryService) -> None:
+def recipes_menu(svc: InventoryService, user: dict) -> None:
     heading("Recipes")
     show_recipes(svc)
-    if confirm("View a recipe's ingredients?"):
+    action = prompt("[v] View ingredients | [a] Set menu availability | [enter] Back").lower()
+    if action == 'v':
         show_recipe_details(svc, ask_id("Recipe ID"))
+    elif action == 'a':
+        item_id = ask_id("Recipe ID")
+        status = prompt("[a] Available | [u] Unavailable | [enter] Cancel").lower()
+        if status in ('a', 'u'):
+            svc.set_menu_availability(item_id, status == 'a', user_id=user['userID'])
+            print("  Menu availability updated.")
 
 
 def order_create(svc: InventoryService, user: dict) -> None:
     heading("Create customer order")
-    show_recipes(svc)
+    show_recipes(svc, available_only=True)
     print("  Add recipes. Leave recipe ID blank to finish.")
     items: dict[int, int] = {}
     while True:
@@ -358,20 +370,32 @@ def complete_order_flow(svc: InventoryService, user: dict, order_id: int) -> Non
             print('  No discounts are currently affordable and applicable to this order; points will still be earned.')
         quote = loyalty.preview_purchase(customer_id, order_id, reward_id=reward_id)
         print(f'  Order: ${quote.purchase_amount:.2f} CAD | reward: -${quote.discount_amount:.2f} CAD '
-              f'| after reward (informational): ${quote.final_amount:.2f} CAD')
+              f'| amount due: ${quote.final_amount:.2f} CAD')
         print(f'  Loyalty points: {quote.previous_balance} - {quote.points_redeemed} '
               f'+ {quote.points_earned} = {quote.new_balance}')
-        print('  Note: payment is not processed; the discount is recorded for loyalty reporting only.')
+    amount_due = float(quote.final_amount) if loyalty is not None else order['totalAmount']
+    print(f'  Amount due: ${amount_due:.2f} CAD. Record payment received outside the app.')
+    if amount_due:
+        options = {str(index): method for index, method in enumerate(PAYMENT_METHODS, 1)}
+        for key, label in options.items():
+            print(f'  {key}. {label}')
+        method = options.get(prompt('Payment method (blank to cancel)'))
+        if method is None:
+            print('  No payment or order completion recorded.')
+            return
+    else:
+        method = NO_PAYMENT_DUE
     if not confirm('Complete order and deduct inventory' +
                    (' (including loyalty points)' if loyalty else ' (no loyalty points)') + '?'):
         print('  Completion cancelled; order remains Pending. No stock or points deducted.')
         return
     if loyalty is None:
-        result = svc.complete_customer_order(order_id, user['userID'])
+        result = svc.completeOrder(order_id, user['userID'],payment_method=method,expected_amount=amount_due)
         print(f"  Completed order #{result['order_id']}. No loyalty transaction recorded.")
     else:
         result = loyalty.complete_order_with_loyalty(user['userID'], customer_id,
-                                                      order_id, reward_id=reward_id)
+                                                    order_id, reward_id=reward_id,
+                                                    payment_method=method, expected_amount=amount_due)
         print(f"  Completed order #{result['order_id']}. Stock deducted and "
               f"{result['pointsEarned']} loyalty points earned.")
         print('\n' + loyalty.generate_receipt(result['loyaltyTransactionID']))
@@ -397,12 +421,21 @@ def orders_menu(svc: InventoryService, user: dict) -> None:
         return
     table(svc.order_recipes(order_id), [("recipeID", "ID"), ("name", "Recipe"),
                                         ("quantity", "Servings"), ("price", "Unit price")])
-    action = prompt("[c] Complete | [x] Cancel pending order | [enter] Back").lower()
+    order = svc.order_details(order_id)
+    if order['paymentMethod'] is not None:
+        print(f"  Payment: {order['paymentMethod']} | ${order['paymentAmount']:.2f} CAD | {order['paymentStatus']}")
+    delete = " | [d] Delete order" if user['role']=='Owner' else ""
+    action = prompt(f"[c] Complete | [x] Cancel pending order{delete} | [enter] Back").lower()
     if action == "c":
         complete_order_flow(svc, user, order_id)
     elif action == "x" and confirm("Cancel order?"):
         svc.cancel_customer_order(order_id)
         print("  Order cancelled; no stock was deducted.")
+    elif action == "d" and user['role']=='Owner':
+        print("  Stock, payments, loyalty and accounting history will be retained.")
+        if confirm(f"Remove order #{order_id} from Orders and forecasts?"):
+            svc.delete_customer_order(order_id,user['userID'])
+            print("  Order removed from Orders and forecasts.")
 
 
 def alerts_menu(svc: InventoryService) -> None:
@@ -422,7 +455,7 @@ def alerts_menu(svc: InventoryService) -> None:
             print("  Note: if inventory changes while still low, a new alert can be raised.")
 
 
-def purchase_create(svc: InventoryService) -> None:
+def purchase_create(svc: InventoryService, user: dict) -> None:
     heading("Create inventory purchase order")
     active = svc.alerts()
     if active:
@@ -436,8 +469,9 @@ def purchase_create(svc: InventoryService) -> None:
         return
     notes = prompt("Notes")
     if confirm("Confirm and save this purchase order?"):
-        po_id = svc.create_purchase_order(items, notes)
-        print(f"  Inventory purchase order #{po_id} Confirmed and saved.")
+        po_id = svc.create_purchase_order(items, notes, user_id=user['userID'])
+        status = 'Confirmed' if user['role']=='Owner' else 'Pending Approval'
+        print(f"  Inventory purchase order #{po_id} saved as {status}.")
         print("  Inventory will increase only when its delivery is received.")
 
 
@@ -447,7 +481,7 @@ def show_purchase_orders(svc: InventoryService) -> None:
            ("status", "Status"), ("itemsCount", "Lines"), ("notes", "Notes")])
 
 
-def purchase_menu(svc: InventoryService) -> None:
+def purchase_menu(svc: InventoryService, user: dict) -> None:
     heading("Inventory purchase orders")
     show_purchase_orders(svc)
     po_id = ask_id("Purchase order ID (blank to return)", optional=True)
@@ -456,6 +490,11 @@ def purchase_menu(svc: InventoryService) -> None:
               [("ingredientID", "ID"), ("ingredientName", "Ingredient"),
                ("quantityOrdered", "Ordered"), ("receivedQuantity", "Received"),
                ("remaining", "Remaining"), ("unit", "Unit")])
+        if user['role']=='Owner' and any(row['inventoryOrderID']==po_id and row['status']=='Pending Approval'
+                                        for row in svc.purchase_orders()):
+            if confirm(f'Approve purchase order #{po_id} for receiving?'):
+                svc.approveInventoryOrder(po_id,user['userID'])
+                print('  Purchase order approved.')
 
 
 def transaction_history(svc: InventoryService) -> None:
@@ -626,7 +665,7 @@ def demo_menu(svc: InventoryService, user: dict) -> bool:
 def profile_menu(svc: ProfileService, user: dict) -> None:
     """View and optionally edit the signed-in user's profile."""
     try:
-        profile = svc.view_profile(user['userID'])
+        profile = svc.viewProfile(user['userID'])
     except ProfileNotFoundError as exc:
         print(f"  {exc}")
         return
@@ -657,14 +696,14 @@ def profile_menu(svc: ProfileService, user: dict) -> None:
             print('  Nothing changed. The profile remains unchanged.')
             return
         try:
-            profile.validate_changes(changes)
+            profile.validateChanges(changes)
         except ProfileError as exc:
             print(f'  Please correct the information: {exc}')
             continue  # exceptional flow 5A.4A: display error and retry
         if not confirm('Save these changes?'):
             print('  Update cancelled. Unsaved changes were discarded.')
             return  # exceptional flow 5A.3A
-        profile = svc.update_profile(user['userID'], changes, expected_version=profile.version)
+        profile = svc.updateProfile(user['userID'], changes, expected_version=profile.version)
         user['name'] = profile.name  # menu heading uses shared User.name
         user['email'] = profile.email
         print('  Profile successfully updated and saved.')
@@ -1183,8 +1222,10 @@ def loyalty_staff_menu(svc: LoyaltyService, user: dict) -> None:
   6. List rewards
   7. Configure rewards (Owner only)
   8. Suspend/reactivate loyalty account (Owner only)
-  9. List all Customer users (with enrollment status)
-  0. Back to main menu''')
+  9. List all Customer users (with enrollment status)''')
+        if user['role']=='Owner':
+            print('  10. View loyalty report')
+        print('  0. Back to main menu')
         choice = prompt('Select an option')
         if choice == '0':
             return
@@ -1203,7 +1244,7 @@ def loyalty_staff_menu(svc: LoyaltyService, user: dict) -> None:
                     if pw != pw2:
                         raise LoyaltyError('Passwords do not match. Customer was not created.')
                 if confirm('Register in the loyalty program?'):
-                    result = svc.register_customer(user['userID'], name,
+                    result = svc.register(user['userID'], name,
                          email=email or None, phone_number=phone or None,
                          username=username or None, password=pw or None,
                          date_of_birth=dob or None)
@@ -1255,7 +1296,7 @@ def loyalty_staff_menu(svc: LoyaltyService, user: dict) -> None:
                         result = svc.process_eligible_purchase(user['userID'], customer_id,
                                                                order_id, eligible_amount=amount or None)
                     else:
-                        result = svc.redeem_reward(user['userID'], customer_id,
+                        result = svc.processRedemption(user['userID'], customer_id,
                                                    order_id, reward_id,
                                                    eligible_amount=amount or None)
                     print('\n' + svc.generate_receipt(result['loyaltyTransactionID']))
@@ -1299,6 +1340,14 @@ def loyalty_staff_menu(svc: LoyaltyService, user: dict) -> None:
                        ('userStatus', 'Login'), ('loyaltyStatus', 'Loyalty'),
                        ('pointsBalance', 'Points')])
                 print('  Not enrolled? Use 5 → 2 with their User ID. Use User ID when linking orders.')
+            elif choice == '10' and user['role']=='Owner':
+                start = prompt('Start date (YYYY-MM-DD)')
+                end = prompt('End date (YYYY-MM-DD)')
+                report = svc.viewLoyaltyReports(user['userID'],start,end)
+                print(f"  Customers with activity: {report['activeCustomers']:,}")
+                print(f"  Points earned: {report['pointsEarned']:,} | Points redeemed: {report['pointsRedeemed']:,}")
+                print(f"  Discounts applied: ${report['discounts']:,.2f} CAD")
+                table(report['rewards'], [('rewardID','Reward ID'), ('name','Reward'), ('redemptions','Redemptions')])
             else:
                 print('  Invalid selection.')
         except (LoyaltyError, sqlite3.Error) as exc:
@@ -1468,7 +1517,7 @@ def payroll_menu(svc: InventoryService, user: dict) -> None:
                           'rates (7), then validate and calculate (3) first.')
                     continue
                 if confirm('Approve this payroll summary?'):
-                    pay.approve(actor, payroll.payrollID)
+                    pay.approvePayroll(actor, payroll.payrollID)
                     print('  Payroll approved. Pay stubs are now available (option 6).')
                 else:
                     print('  Not approved. Correct the hours (2) or rates (7), then recalculate (3).')
@@ -1611,7 +1660,7 @@ def feedback_menu(svc: FeedbackService, user: dict) -> None:
                     rating = int(raw_rating)
                 else:
                     raise FeedbackError('Rating must be a whole number from 1 to 5, or blank to skip.')
-                saved = svc.submit_feedback(user['userID'], text, rating)
+                saved = svc.submitFeedback(user['userID'], text, rating)
                 print(f'  Feedback #{saved.feedbackID} was successfully received and saved.')
             elif role == 'Customer' and choice == '2':
                 submitted = svc.view_submitted_feedback(user['userID'])
@@ -1652,7 +1701,7 @@ def feedback_menu(svc: FeedbackService, user: dict) -> None:
                     input('\nPress Enter to continue...')
                     continue
                 if confirm('Mark this feedback as reviewed?'):
-                    updated = svc.review_feedback(user['userID'], target_id)
+                    updated = svc.reviewFeedback(user['userID'], target_id)
                     print(f'  Feedback #{updated.feedbackID} is now {updated.status}.')
                 else:
                     print('  Review cancelled; status was not changed.')
@@ -1747,7 +1796,7 @@ def menu(svc: InventoryService, user: dict) -> None:
             "1": lambda: order_create(svc, user),
             "2": lambda: orders_menu(svc, user),
             "3": lambda: edit_recipe(svc),
-            "4": lambda: recipes_menu(svc),
+            "4": lambda: recipes_menu(svc, user),
             "5": lambda: loyalty_staff_menu(LoyaltyService(svc.db_path), user),
             "6": lambda: feedback_menu(FeedbackService(svc.db_path), user),
             "7": lambda: inventory_view(svc),
@@ -1755,8 +1804,8 @@ def menu(svc: InventoryService, user: dict) -> None:
             "9": lambda: adjustment(svc, user),
             "10": lambda: set_reorder(svc),
             "11": lambda: alerts_menu(svc),
-            "12": lambda: purchase_create(svc),
-            "13": lambda: purchase_menu(svc),
+            "12": lambda: purchase_create(svc, user),
+            "13": lambda: purchase_menu(svc, user),
             "14": lambda: delivery(svc, user),
             "15": lambda: suppliers_menu(svc),
             "16": lambda: transaction_history(svc),

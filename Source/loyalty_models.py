@@ -157,12 +157,12 @@ class LoyaltyTransaction:
             loyaltyAccountID,orderID,employeeUserID,purchaseAmount,eligibleAmount,
             discountAmount,finalAmount,pointsEarned,pointsRedeemed,balanceAfter,rewardID,
             pointsChange,type,transactionDate,publicUUID)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?)''',
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?,strftime('%Y-%m-%dT%H:%M:%SZ','now')),?)''',
             (self.accountID, self.orderID, self.employeeUserID,
              float(self.purchaseAmount), float(self.eligibleAmount),
              float(self.discountAmount), float(self.finalAmount),
              self.pointsEarned, self.pointsRedeemed, self.balanceAfter, self.rewardID,
-             self.pointsChange, self.type, public_uuid))
+             self.pointsChange, self.type, self.transactionDate, public_uuid))
         self.transactionID = cur.lastrowid
         self.publicUUID = public_uuid
         self.transactionDate = db.execute('''SELECT transactionDate FROM LoyaltyTransaction
@@ -208,9 +208,9 @@ class Redemption:
         cur = db.execute('''INSERT INTO Redemption(
             loyaltyTransactionID,rewardID,pointsUsed,discountAmount,status,
             redemptionDate,publicUUID)
-            VALUES(?,?,?,?,?,CURRENT_TIMESTAMP,?)''',
+            VALUES(?,?,?,?,?,COALESCE(?,strftime('%Y-%m-%dT%H:%M:%SZ','now')),?)''',
             (self.transactionID, self.rewardID, self.pointsUsed,
-             float(self.discountAmount), self.status, public_uuid))
+             float(self.discountAmount), self.status, self.redemptionDate, public_uuid))
         self.redemptionID = cur.lastrowid
         self.publicUUID = public_uuid
         self.redemptionDate = db.execute('''SELECT redemptionDate FROM Redemption
