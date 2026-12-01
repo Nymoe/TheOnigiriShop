@@ -31,7 +31,7 @@ class ClassDiagramAlignmentTests(unittest.TestCase):
 
     def order(self):
         order_id = self.shop.create_customer_order({self.recipe_id: 1}, self.staff)
-        self.shop.complete_customer_order(order_id, self.staff)
+        self.shop.completeOrder(order_id, self.staff)
         return order_id
 
     def test_optional_account_and_one_to_many_transactions(self):
@@ -95,8 +95,8 @@ class ClassDiagramAlignmentTests(unittest.TestCase):
         self.assertFalse(reward.isEligible(0))
         UUID(reward.publicUUID)
         self.service.process_eligible_purchase(self.staff, self.customer_id, self.order())
-        first = self.service.redeem_reward(self.staff, self.customer_id, self.order(), reward_id)
-        second = self.service.redeem_reward(self.staff, self.customer_id, self.order(), reward_id)
+        first = self.service.processRedemption(self.staff, self.customer_id, self.order(), reward_id)
+        second = self.service.processRedemption(self.staff, self.customer_id, self.order(), reward_id)
         for result in (first, second):
             tx = self.service.transaction_model(result['loyaltyTransactionID'])
             redemption = self.service.redemption_model(tx.transactionID)

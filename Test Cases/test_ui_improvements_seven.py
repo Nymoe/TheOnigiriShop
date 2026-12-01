@@ -118,7 +118,7 @@ class ImprovementsSevenTests(unittest.TestCase):
     def test_navigation_animation_finishes_before_slow_page_query(self):
         measured=[]
         def slow_page():
-            measured.append((self.app.nav_indicator.winfo_y(),self.app.nav_buttons['Accounting'].winfo_y()))
+            measured.append((self.app.nav_canvas.highlight_top,self.app.nav_canvas.row_top('Accounting')))
             sleep(.2)
         with patch.object(self.app,'page_accounting',side_effect=slow_page):
             started=perf_counter();self.app.navigate('Accounting')
@@ -129,6 +129,114 @@ class ImprovementsSevenTests(unittest.TestCase):
         self.app.navigate('Inventory');self.app.navigate('Orders')
         self.app.after(300,self.app.quit);self.app.mainloop()
         self.assertEqual(self.app.current_page,'Orders')
+
+    def test_returning_to_page_reuses_its_widgets_filters_and_selection(self):
+        self.app.svc.add_ingredient('Rice','g',10,1,self.app.user['userID'])
+        self.app.show_page('Inventory');self.app.update()
+        body,tree=self.app.body,self.app.data_tree
+        controls=self.app.table_controls
+        controls['query'].set('Rice')
+        row=tree.get_children()[0]
+        tree.selection_set(row)
+        self.app.show_page('Recipes');self.app.update()
+        self.assertFalse(body.winfo_ismapped())
+        self.assertIsNot(self.app.data_tree,tree)
+        with patch.object(self.app,'page_inventory',wraps=self.app.page_inventory) as build:
+            self.app.show_page('Inventory');self.app.update()
+            build.assert_not_called()
+        self.assertIs(self.app.body,body)
+        self.assertIs(self.app.data_tree,tree)
+        self.assertIs(self.app.table_controls,controls)
+        self.assertEqual(tree.selection(),(row,))
+        self.assertEqual(controls['query'].get(),'Rice')
+        self.assertTrue(body.winfo_ismapped())
+
+    def test_cached_page_refreshes_after_an_external_commit_and_clears_at_logout(self):
+        from inventory_service import InventoryService
+
+        self.app.show_page('Inventory');self.app.update()
+        old=self.app.body
+        self.app.show_page('Dashboard');self.app.update()
+        external=InventoryService(self.app.db_path)
+        external.add_ingredient('Seaweed','sheets',30,1,self.app.user['userID'])
+        self.app.show_page('Inventory');self.app.update()
+        self.assertFalse(old.winfo_exists())
+        self.assertEqual([r['ingredientName'] for r in self.app.data_tree.dataset],['Seaweed'])
+        body=self.app.body
+        self.app.show_auth();self.app.update()
+        self.assertFalse(body.winfo_exists())
+        self.assertEqual(self.app._page_cache,{})
+        self.assertIsNone(self.app._page_reader)
+
+    def test_idle_preparation_keeps_dashboard_active_and_first_visit_reuses_inventory(self):
+        active=self.app.body
+        self.assertNotIn('Inventory',self.app._page_cache)
+        self.app._cancel_page_preparation()
+        self.app._warm_pages=['Inventory','Loyalty','Accounting']
+        self.app._warm_pointer=self.app.winfo_pointerxy()
+        before=self.app.db_path.read_bytes()
+        for page in ('Inventory','Loyalty','Accounting'):
+            self.app._cancel_page_preparation()
+            self.app._prepare_next_page()
+            self.assertIn(page,self.app._page_cache)
+            self.assertFalse(self.app._page_cache[page].body.winfo_ismapped())
+            self.assertIs(self.app.body,active)
+        self.assertEqual(before,self.app.db_path.read_bytes())
+        page=self.app._page_cache['Inventory']
+        with patch.object(self.app,'page_inventory') as render:
+            self.app.navigate('Inventory');self.app.update_idletasks()
+            render.assert_not_called()
+        self.assertIs(self.app.body,page.body)
+        self.assertEqual(self.app.current_page,'Inventory')
+        self.app.show_auth()
+        self.assertIsNone(self.app._warm_after)
+        self.assertEqual(self.app._page_cache,{})
+
+    def test_cached_navigation_opens_on_idle_without_waiting_for_the_slide(self):
+        self.app.show_page('Inventory');self.app.update()
+        inventory=self.app.body
+        self.app.show_page('Dashboard');self.app.update()
+        with patch.object(self.app,'page_inventory') as build, \
+             patch.object(self.app,'_animate_navigation',wraps=self.app._animate_navigation) as slide:
+            self.app.navigate('Inventory')
+            self.app.update_idletasks()
+            build.assert_not_called()
+            slide.assert_called_once_with('Inventory')
+            self.assertEqual(self.app.current_page,'Inventory')
+            self.assertIs(self.app.body,inventory)
+
+    def test_rapid_navigation_redirects_the_slide_without_loading_superseded_pages(self):
+        frames=[]
+        canvas=self.app.nav_canvas
+        position=canvas.highlight
+        def capture(top):
+            position(top)
+            frames.append(top)
+
+        with patch.object(canvas,'highlight',side_effect=capture), \
+             patch.object(self.app,'page_inventory') as inventory, \
+             patch.object(self.app,'page_orders') as orders:
+            self.app.navigate('Inventory')
+            self.app.after(40,lambda:self.app.navigate('Orders'))
+            self.app.after(600,self.app.quit)
+            self.app.mainloop()
+            inventory.assert_not_called()
+            orders.assert_called_once()
+        self.assertEqual(self.app.current_page,'Orders')
+        destination=canvas.row_top('Orders')
+        self.assertEqual(canvas.highlight_top,destination)
+        self.assertEqual(frames[-1],destination)
+        self.assertGreater(len(set(frames)),2)
+
+    def test_sidebar_keyboard_focus_can_select_module(self):
+        nav=self.app.nav_canvas
+        nav.focus_force();self.app.update()
+        nav.event_generate('<Down>')
+        self.assertEqual(nav.accessible_name,'Inventory')
+        self.assertEqual(nav.itemcget(nav._focus_mark,'state'),'normal')
+        with patch.object(nav,'_select') as select:
+            nav.event_generate('<Return>')
+            select.assert_called_once_with('Inventory')
 
     @unittest.skipUnless(os.name=='nt','Windows accessibility tools')
     def test_windows_tools_use_shell_launch_and_handle_cancelled_consent(self):

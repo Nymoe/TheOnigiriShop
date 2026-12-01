@@ -67,12 +67,16 @@ class UserManagementService:
             _owner(db, actor_id)
             return [dict(row) for row in db.execute('''
                 SELECT u.userID, e.employeeID, o.ownerID, u.name, u.username, u.role,
+                       u.email, p.profileID, p.phoneNumber, p.dateOfBirth,
                        CASE WHEN u.role='Customer'
                             THEN CAST(c.customerID AS TEXT) ELSE '—' END AS customerID,
+                       CASE WHEN u.role='Customer' THEN COALESCE(a.status,'Not enrolled') END AS loyaltyStatus,
+                       CASE WHEN u.role='Customer' THEN a.pointsBalance END AS pointsBalance,
                        CASE WHEN u.accountActive=1 THEN 'Active' ELSE 'Inactive' END AS status
                 FROM "User" u LEFT JOIN Employee e ON e.userID=u.userID
                 LEFT JOIN Owner o ON o.userID=u.userID
                 LEFT JOIN Customer c ON c.userID=u.userID
+                LEFT JOIN Profile p ON p.userID=u.userID
                 LEFT JOIN LoyaltyAccount a ON a.customerID=c.customerID
                 ORDER BY u.userID
             ''')]

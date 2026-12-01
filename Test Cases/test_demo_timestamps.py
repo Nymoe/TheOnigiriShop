@@ -36,6 +36,29 @@ class DemoTimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):populate_trend_history(self.svc,self.owner)
         self.assertEqual(before,self.path.read_bytes())
 
+    def test_starter_import_uses_est_day_even_after_utc_midnight(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from demo_timestamps import EST, randomize_new_demo_events
+        from accounting_service import AccountingLedger
+
+        now = datetime(2026, 11, 30, 20, 30, tzinfo=EST)
+        self.assertNotEqual(now.date(), now.astimezone(timezone.utc).date())
+        with patch('demo_tools.datetime', wraps=datetime) as clock, \
+             patch('demo_tools.randomize_new_demo_events',
+                   side_effect=lambda db, before: randomize_new_demo_events(db, before, now=now)):
+            clock.now.return_value = now
+            populate_demo_data(self.svc, self.owner)
+        with closing(connect(self.path)) as db:
+            dates = [datetime.fromisoformat(r[0]).replace(tzinfo=EST)
+                     for r in db.execute('SELECT orderDate FROM "Order" ORDER BY orderID')]
+            self.assertEqual(dates, sorted(dates))
+            self.assertTrue(all(stamp.date() == now.date() and stamp <= now for stamp in dates))
+            date_column = AccountingLedger(self.path).date_column
+            sales = [datetime.fromisoformat(r[0]).replace(tzinfo=EST) for r in db.execute(
+                f'SELECT "{date_column}" FROM AccountingTransaction WHERE sourceType=?', ('Order',))]
+            self.assertTrue(sales and all(stamp <= now for stamp in sales))
+
     def test_payroll_time_is_separate_from_valid_calendar_date(self):
         from user_identity_service import role_id
         employee=self.svc.create_user('Staff','staff','EmployeePassword123!','Employee')

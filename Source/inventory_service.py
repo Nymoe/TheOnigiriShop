@@ -6,7 +6,9 @@ command-line interface. Quantities are stored in the ingredient's named unit.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from hashlib import pbkdf2_hmac
 import hmac
 import math
@@ -16,7 +18,7 @@ import sqlite3
 from uuid import uuid4
 
 from inventory_db import connect, initialize, transaction
-from accounting_service import post_source_transaction
+from accounting_service import postTransaction
 from profile_service import _validate_dob, _validate_phone
 
 EPSILON = 1e-8
@@ -80,16 +82,112 @@ def _must_get(db: sqlite3.Connection, table: str, key: str, value: int):
 
 
 def _today() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now(timezone(timedelta(hours=-5))).isoformat(timespec="seconds")
 
 
 def _date_today() -> str:
     """Use a consistent ISO date for records shared across services."""
-    return date.today().isoformat()
+    return _today()[:10]
 
 
 def _rows(query_result: sqlite3.Cursor) -> list[dict]:
     return [dict(row) for row in query_result.fetchall()]
+
+
+PAYMENT_METHODS = ("Cash", "External card", "Other")
+NO_PAYMENT_DUE = "No payment due"
+
+
+def _staff_actor(db: sqlite3.Connection, user_id: int, *, owner_only: bool = False):
+    user = db.execute('SELECT role, accountActive FROM "User" WHERE userID=?',
+                      (_ident(user_id, "User ID"),)).fetchone()
+    roles = ("Owner",) if owner_only else ("Owner", "Employee")
+    if not user or not user["accountActive"] or user["role"] not in roles:
+        raise InventoryError("Active Owner access required." if owner_only
+                             else "Active staff access required.")
+    return user["role"]
+
+
+@dataclass(frozen=True)
+class MenuItem:
+    menuItemID: int
+    name: str
+    price: float
+    isAvailable: bool
+
+    def getPrice(self) -> float:
+        return self.price
+
+
+@dataclass(frozen=True)
+class OrderItem:
+    quantity: int
+    unitPrice: float
+
+    def calculateSubtotal(self) -> Decimal:
+        return Decimal(str(self.unitPrice)) * self.quantity
+
+
+@dataclass(frozen=True)
+class Payment:
+    amount: float
+    paymentMethod: str
+
+    def confirmPayment(self, db: sqlite3.Connection, order_id: int,
+                       expected_amount: float | None = None) -> bool:
+        allowed = (NO_PAYMENT_DUE,) if self.amount == 0 else PAYMENT_METHODS
+        if self.paymentMethod not in allowed:
+            raise InventoryError("Select a valid payment method for the order total.")
+        if expected_amount is not None and self.amount != expected_amount:
+            raise InventoryError("The amount due changed. Review checkout again.")
+        db.execute("""INSERT INTO Payment(orderID, amount, paymentMethod, status)
+                      VALUES (?, ?, ?, 'Confirmed')""",
+                   (order_id, self.amount, self.paymentMethod))
+        return True
+
+
+@dataclass(frozen=True)
+class SupplierInvoice:
+    invoiceDate: str
+    amount: object
+    reference: str = ""
+
+    def validateInvoice(self) -> bool:
+        try:
+            day = date.fromisoformat(self.invoiceDate)
+            value = Decimal(str(self.amount))
+            valid = (value.is_finite() and value > 0
+                     and value == value.quantize(Decimal('0.01')))
+        except (ValueError, TypeError, InvalidOperation) as exc:
+            raise InventoryError("Enter a valid invoice date and amount in CAD.") from exc
+        if day.isoformat() != self.invoiceDate or day > date.today():
+            raise InventoryError("Invoice date must be YYYY-MM-DD and cannot be in the future.")
+        if not valid:
+            raise InventoryError("A supplier invoice amount must be positive and accurate to cents.")
+        return True
+
+    def record(self, db: sqlite3.Connection, supplier_id: int | None,
+               movement_id: int, description: str) -> int:
+        self.validateInvoice()
+        reference = self.reference.strip()
+        if reference and db.execute(
+            """SELECT 1 FROM SupplierInvoice
+               WHERE COALESCE(supplierID,0)=? AND reference=? COLLATE NOCASE""",
+            (supplier_id or 0, reference),
+        ).fetchone():
+            raise InventoryError("This supplier invoice reference has already been recorded.")
+        db.execute("""INSERT INTO SupplierInvoice
+                      (invoiceDate, amount, status, reference, supplierID, deliveryTransactionID)
+                      VALUES (?, ?, 'Validated', ?, ?, ?)""",
+                   (self.invoiceDate, float(self.amount), reference or None, supplier_id, movement_id))
+        movement_date = db.execute('SELECT transactionDate FROM InventoryTransaction WHERE transactionID=?',
+                                   (movement_id,)).fetchone()['transactionDate']
+        posting_date = movement_date if movement_date[:10] == self.invoiceDate else self.invoiceDate
+        return postTransaction(
+            db, kind='Purchase', when=posting_date, description=description,
+            reference=reference or f'DELIVERY-{movement_id}', amount=self.amount,
+            source_type='Delivery', source_id=movement_id,
+        )
 
 
 class InventoryService:
@@ -226,8 +324,8 @@ class InventoryService:
         ''', (delta, action if not notes else f"{action}: {notes}", timestamp[:10], ingredient_id))
         return int(movement_id)
 
-    def _apply_change(self, db: sqlite3.Connection, ingredient_id: int, delta: float,
-                      user_id: int | None, action: str, **kwargs) -> float:
+    def applyToInventory(self, db: sqlite3.Connection, ingredient_id: int, delta: float,
+                         user_id: int | None, action: str, **kwargs) -> float:
         recorded_ids = kwargs.pop('recorded_ids', None)
         item = _must_get(db, "InventoryItem", "ingredientID", ingredient_id)
         new_qty = float(item["quantityOnHand"]) + delta
@@ -245,25 +343,26 @@ class InventoryService:
         self._sync_alert(db, ingredient_id)
         return new_qty
 
-    def adjust_stock(self, ingredient_id: int, action: str, quantity: float,
-                     user_id: int, notes: str = "",
-                     *, accounting_amount: float | None = None) -> float:
+    def updateQuantity(self, ingredient_id: int, action: str, quantity: float,
+                       user_id: int, notes: str = "",
+                       *, accounting_amount: float | None = None) -> float:
         quantity = _quantity(quantity)
         action = action.strip().lower()
         if action not in {"add", "remove"}:
             raise InventoryError("Choose add or remove.")
         delta = quantity if action == "add" else -quantity
         with transaction(self.db_path) as db:
+            stamp = _today()
             movements: list[int] = []
-            new_level = self._apply_change(db, _ident(ingredient_id), delta, user_id,
-                                           "Manual Adjustment", notes=notes.strip(),
-                                           recorded_ids=movements)
+            new_level = self.applyToInventory(db, _ident(ingredient_id), delta, user_id,
+                                              "Manual Adjustment", notes=notes.strip(),
+                                              recorded_ids=movements, transaction_date=stamp)
             if accounting_amount is not None:
                 if isinstance(accounting_amount, bool) or float(accounting_amount) <= 0:
                     raise InventoryError('Enter a positive accounting value for this adjustment, '
                                          'or leave it blank when the value is unknown.')
-                post_source_transaction(
-                    db, kind='Inventory Adjustment', when=_date_today(),
+                postTransaction(
+                    db, kind='Inventory Adjustment', when=stamp,
                     description=f'Manual inventory {action} for ingredient #{ingredient_id}',
                     reference=f'ADJUSTMENT-{movements[0]}', amount=accounting_amount,
                     source_type='Adjustment', source_id=movements[0],
@@ -303,11 +402,14 @@ class InventoryService:
                          supplier_id: int | None = None,
                          purchase_order_id: int | None = None,
                          *, purchase_amount: float | None = None,
-                         invoice_reference: str = '') -> int | None:
+                         invoice_reference: str = '', invoice_date: str = '') -> int | None:
         if not quantities:
             raise InventoryError("Select at least one ingredient to receive.")
         clean = {_ident(k, "Ingredient ID"): _quantity(v) for k, v in quantities.items()}
         with transaction(self.db_path) as db:
+            _staff_actor(db, user_id)
+            if purchase_amount is None and (invoice_reference.strip() or invoice_date.strip()):
+                raise InventoryError("Enter an invoice amount with its date or reference.")
             movement_ids: list[int] = []
             if supplier_id is not None:
                 _must_get(db, "Supplier", "supplierID", _ident(supplier_id))
@@ -336,10 +438,10 @@ class InventoryService:
                             f"Receiving {quantity:g} exceeds {remaining:g} outstanding for ingredient #{ingredient_id}."
                         )
             for ingredient_id, quantity in clean.items():
-                self._apply_change(db, ingredient_id, quantity, user_id, "Supplier Delivery",
-                                   supplier_id=supplier_id,
-                                   inventory_order_id=purchase_order_id,
-                                   recorded_ids=movement_ids)
+                self.applyToInventory(db, ingredient_id, quantity, user_id, "Supplier Delivery",
+                                      supplier_id=supplier_id,
+                                      inventory_order_id=purchase_order_id,
+                                      recorded_ids=movement_ids)
                 if purchase_order_id is not None:
                     db.execute('UPDATE InventoryOrderLine SET receivedQuantity=receivedQuantity+? '
                                'WHERE inventoryOrderID=? AND ingredientID=?',
@@ -351,18 +453,12 @@ class InventoryService:
                 db.execute('UPDATE InventoryOrder SET status=? WHERE inventoryOrderID=?',
                            ("Received" if complete else "Partially Received", purchase_order_id))
             if purchase_amount is not None:
-                if isinstance(purchase_amount, bool) or float(purchase_amount) <= 0:
-                    raise InventoryError('A supplier invoice amount must be greater than zero; '
-                                         'leave it blank if not yet known.')
                 receipt_id = movement_ids[0]
-                return post_source_transaction(
-                    db, kind='Purchase', when=_date_today(),
-                    description=(f'Supplier delivery for purchase order #{purchase_order_id}'
-                                 if purchase_order_id is not None
-                                 else f'Supplier delivery #{receipt_id}'),
-                    reference=invoice_reference.strip() or f'DELIVERY-{receipt_id}',
-                    amount=purchase_amount, source_type='Delivery', source_id=receipt_id,
-                )
+                invoice = SupplierInvoice(invoice_date.strip() or _date_today(), purchase_amount,
+                                          invoice_reference)
+                description = (f'Supplier delivery for purchase order #{purchase_order_id}'
+                               if purchase_order_id is not None else f'Supplier delivery #{receipt_id}')
+                return invoice.record(db, supplier_id, receipt_id, description)
             return None
 
     # ----- RECIPES (join table stores quantity of each ingredient per serving) -----
@@ -395,8 +491,19 @@ class InventoryService:
             db.execute('DELETE FROM RecipeIngredient WHERE recipeID=? AND ingredientID=?',
                        (_ident(recipe_id), _ident(ingredient_id)))
 
-    def recipes(self) -> list[dict]:
-        return self._read('SELECT recipeID, name, price FROM Recipe ORDER BY name COLLATE NOCASE')
+    def recipes(self, *, available_only: bool = False) -> list[dict]:
+        where = "WHERE m.isAvailable=1" if available_only else ""
+        return self._read(f"""SELECT r.recipeID, r.name, r.price, m.isAvailable
+                              FROM Recipe r JOIN MenuItem m ON m.menuItemID=r.recipeID
+                              {where} ORDER BY r.name COLLATE NOCASE""")
+
+    def set_menu_availability(self, recipe_id: int, available: bool, *, user_id: int) -> None:
+        with transaction(self.db_path) as db:
+            _staff_actor(db, user_id)
+            item_id = _ident(recipe_id, "Menu item ID")
+            _must_get(db, "MenuItem", "menuItemID", item_id)
+            db.execute("UPDATE MenuItem SET isAvailable=? WHERE menuItemID=?",
+                       (int(available), item_id))
 
     def recipe_ingredients(self, recipe_id: int) -> list[dict]:
         return self._read('''SELECT ri.ingredientID, i.ingredientName, i.unit,
@@ -421,18 +528,24 @@ class InventoryService:
             _must_get(db, "User", "userID", user_id)
             if customer_id is not None:
                 self._validate_order_customer(db, customer_id)
-            total = 0.0
+            total = Decimal(0)
+            prices = {}
             for recipe_id, count in clean.items():
                 recipe = _must_get(db, "Recipe", "recipeID", recipe_id)
+                availability = _must_get(db, "MenuItem", "menuItemID", recipe_id)
+                item = MenuItem(recipe_id, recipe["name"], recipe["price"], bool(availability["isAvailable"]))
+                if not item.isAvailable:
+                    raise InventoryError(f'{item.name} is temporarily unavailable.')
                 if not db.execute('SELECT 1 FROM RecipeIngredient WHERE recipeID=?', (recipe_id,)).fetchone():
                     raise InventoryError(f'{recipe["name"]} needs ingredients before it can be ordered.')
-                total += recipe["price"] * count
+                prices[recipe_id] = item.getPrice()
+                total += OrderItem(count, prices[recipe_id]).calculateSubtotal()
             order_id = db.execute('INSERT INTO "Order"(orderDate, totalAmount, status, createdByUserID, customerID) '
                                   'VALUES(?, ?, ?, ?, ?)',
-                                  (_date_today(), round(total, 2), "Pending", user_id, customer_id)).lastrowid
+                                  (_today(), float(round(total, 2)), "Pending", user_id, customer_id)).lastrowid
             for recipe_id, count in clean.items():
-                db.execute('INSERT INTO OrderRecipe(orderID, recipeID, quantity) VALUES(?, ?, ?)',
-                           (order_id, recipe_id, count))
+                db.execute('INSERT INTO OrderRecipe(orderID, recipeID, quantity, unitPrice) VALUES(?, ?, ?, ?)',
+                           (order_id, recipe_id, count, prices[recipe_id]))
             return order_id
 
     def customer_orders(self) -> list[dict]:
@@ -440,10 +553,13 @@ class InventoryService:
         return self._read('''SELECT o.orderID, o.orderDate, o.totalAmount, o.status, o.customerID,
                                     COUNT(orcp.recipeID) AS recipesCount
                              FROM "Order" o LEFT JOIN OrderRecipe orcp ON o.orderID=orcp.orderID
+                             WHERE o.deletedAt IS NULL
                              GROUP BY o.orderID ORDER BY o.orderID DESC''')
 
     def order_details(self, order_id: int) -> dict:
-        rows = self._read('SELECT orderID, totalAmount, status, customerID FROM "Order" WHERE orderID=?',
+        rows = self._read("""SELECT o.orderID, o.totalAmount, o.status, o.customerID,
+                                   p.paymentMethod, p.amount AS paymentAmount, p.status AS paymentStatus
+                            FROM "Order" o LEFT JOIN Payment p ON p.orderID=o.orderID WHERE o.orderID=? AND o.deletedAt IS NULL""",
                           (_ident(order_id, 'Order ID'),))
         if not rows:
             raise InventoryError(f'Order #{order_id} was not found.')
@@ -464,26 +580,32 @@ class InventoryService:
         """Associate a customer with a pending order before it is completed."""
         with transaction(self.db_path) as db:
             order = _must_get(db, 'Order', 'orderID', _ident(order_id, 'Order ID'))
-            if order['status'] != 'Pending':
+            if order['status'] != 'Pending' or order['deletedAt'] is not None:
                 raise InventoryError('Customer assignment can only be changed while the order is Pending.')
             self._validate_order_customer(db, customer_id)
             db.execute('UPDATE "Order" SET customerID=? WHERE orderID=?', (customer_id, order_id))
 
     def order_recipes(self, order_id: int) -> list[dict]:
-        return self._read('''SELECT r.name, r.recipeID, o.quantity, r.price
+        return self._read('''SELECT r.name, r.recipeID, o.quantity,
+                                   COALESCE(o.unitPrice, 'Price Not Recorded') AS price
                              FROM OrderRecipe o JOIN Recipe r ON r.recipeID=o.recipeID
                              WHERE o.orderID=? ORDER BY r.name''', (_ident(order_id),))
 
-    def complete_customer_order(self, order_id: int, user_id: int) -> dict:
+    def completeOrder(self, order_id: int, user_id: int, *,
+                      payment_method: str | None = None, expected_amount: float | None = None) -> dict:
         order_id = _ident(order_id, "Order ID")
         with transaction(self.db_path) as db:
-            return self._complete_order_in_transaction(db, order_id, user_id)
+            result = self._complete_order_in_transaction(db, order_id, user_id)
+            if payment_method is not None:
+                order = _must_get(db, "Order", "orderID", order_id)
+                Payment(order["totalAmount"], payment_method).confirmPayment(db, order_id, expected_amount)
+            return result
 
     def _complete_order_in_transaction(self, db: sqlite3.Connection, order_id: int,
                                        user_id: int) -> dict:
         """Shared stock update, used by normal and atomic loyalty completion."""
         order = _must_get(db, "Order", "orderID", order_id)
-        if order["status"] != "Pending":
+        if order["status"] != "Pending" or order["deletedAt"] is not None:
             raise InventoryError("Only a pending order can be completed.")
         lines = list(db.execute('''SELECT ori.recipeID, ori.quantity, r.name
                                        FROM OrderRecipe ori JOIN Recipe r ON r.recipeID=ori.recipeID
@@ -508,27 +630,39 @@ class InventoryService:
                 )
         if shortages:
             raise InsufficientStockError(shortages)
+        completed_at = _today()
         for ingredient_id, qty in required.items():
-            self._apply_change(db, ingredient_id, -qty, user_id, "Customer Order",
-                               customer_order_id=order_id, notes=f"Order #{order_id} completed")
+            self.applyToInventory(db, ingredient_id, -qty, user_id, "Customer Order",
+                                  customer_order_id=order_id, notes=f"Order #{order_id} completed",
+                                  transaction_date=completed_at)
         db.execute('UPDATE "Order" SET status=? WHERE orderID=?', ("Completed", order_id))
-        sale_id = post_source_transaction(
-            db, kind='Sale', when=order['orderDate'] or _date_today(),
+        sale_id = postTransaction(
+            db, kind='Sale', when=completed_at,
             description=f'Completed customer order #{order_id}',
             reference=f'ORDER-{order_id}', amount=order['totalAmount'],
             source_type='Order', source_id=order_id,
         )
         return {"order_id": order_id, "deductions": dict(required),
-                "accounting_transaction_id": sale_id}
+                "accounting_transaction_id": sale_id, "completed_at": completed_at}
 
     def cancel_customer_order(self, order_id: int) -> None:
         with transaction(self.db_path) as db:
             order = _must_get(db, "Order", "orderID", _ident(order_id))
-            if order["status"] != "Pending" or not db.execute(
+            if order["status"] != "Pending" or order["deletedAt"] is not None or not db.execute(
                 'SELECT 1 FROM OrderRecipe WHERE orderID=?', (order_id,)
             ).fetchone():
                 raise InventoryError("Only a pending prototype order can be cancelled.")
             db.execute('UPDATE "Order" SET status=? WHERE orderID=?', ("Cancelled", order_id))
+
+    def delete_customer_order(self, order_id: int, user_id: int) -> None:
+        """Remove an order from active views while reserving its ID and preserving its audit trail."""
+        with transaction(self.db_path) as db:
+            _staff_actor(db, user_id, owner_only=True)
+            result = db.execute("""UPDATE "Order" SET deletedAt=?, deletedByUserID=?
+                                   WHERE orderID=? AND deletedAt IS NULL""",
+                                (_today(), user_id, _ident(order_id, "Order ID")))
+            if result.rowcount != 1:
+                raise InventoryError("Order not found or already deleted.")
 
     # ----- LOW-STOCK ALERTS -----
     def _sync_alert(self, db: sqlite3.Connection, ingredient_id: int) -> None:
@@ -560,11 +694,14 @@ class InventoryService:
 
     # ----- INVENTORY PURCHASE ORDERS -----
     def create_purchase_order(self, items: dict[int, float], notes: str = "", *,
-                              supplier_id: int | None = None, unit_costs: dict | None = None) -> int:
+                              user_id: int, supplier_id: int | None = None,
+                              unit_costs: dict | None = None) -> int:
         if not items:
             raise InventoryError("Select at least one ingredient to order.")
         clean = {_ident(k, "Ingredient ID"): _quantity(v) for k, v in items.items()}
         with transaction(self.db_path) as db:
+            role = _staff_actor(db, user_id)
+            owner_id = self._owner_for_purchase(db, user_id) if role == "Owner" else None
             if supplier_id is not None:
                 supplier_id=_ident(supplier_id,'Supplier ID')
                 _must_get(db,'Supplier','supplierID',supplier_id)
@@ -573,8 +710,13 @@ class InventoryService:
             if unit_costs and set(unit_costs)-set(clean):
                 raise InventoryError('Unit costs must refer to ingredients on this purchase order.')
             costs={iid:_quantity(value,'Unit cost',zero_ok=True) for iid,value in (unit_costs or {}).items()}
-            po_id = db.execute('INSERT INTO InventoryOrder(orderDate, status, notes,supplierID) VALUES(?,?,?,?)',
-                               (_date_today(), "Confirmed", notes.strip(),supplier_id)).lastrowid
+            status = "Confirmed" if owner_id is not None else "Pending Approval"
+            created_at = _today()
+            po_id = db.execute("""INSERT INTO InventoryOrder
+                                  (orderDate, status, notes, supplierID, createdByUserID, approvedByOwnerID, approvedAt)
+                                  VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                               (created_at, status, notes.strip(), supplier_id, user_id,
+                                owner_id, created_at if owner_id is not None else None)).lastrowid
             for ingredient_id, qty in clean.items():
                 db.execute('INSERT INTO InventoryOrderLine(quantityOrdered, inventoryOrderID, '
                            'ingredientID, receivedQuantity,unitCost) VALUES(?, ?, ?, 0,?)',
@@ -583,8 +725,29 @@ class InventoryService:
                     db.execute('INSERT OR IGNORE INTO SupplierIngredient VALUES(?,?)',(supplier_id,ingredient_id))
             return po_id
 
+    @staticmethod
+    def _owner_for_purchase(db: sqlite3.Connection, user_id: int) -> int:
+        _staff_actor(db, user_id, owner_only=True)
+        owner = db.execute('SELECT ownerID FROM "Owner" WHERE userID=? ORDER BY ownerID LIMIT 1',
+                           (user_id,)).fetchone()
+        if owner is None:
+            raise InventoryError("The signed-in user has no Owner record.")
+        return owner["ownerID"]
+
+    def approveInventoryOrder(self, order_id: int, user_id: int) -> None:
+        with transaction(self.db_path) as db:
+            owner_id = self._owner_for_purchase(db, user_id)
+            order_id = _ident(order_id, "Purchase order ID")
+            updated = db.execute("""UPDATE InventoryOrder SET status='Confirmed',
+                                    approvedByOwnerID=?, approvedAt=?
+                                    WHERE inventoryOrderID=? AND status='Pending Approval'""",
+                                 (owner_id, _today(), order_id))
+            if updated.rowcount != 1:
+                raise InventoryError("Only a purchase order pending approval can be approved.")
+
     def purchase_orders(self) -> list[dict]:
         return self._read('''SELECT io.inventoryOrderID, io.orderDate, io.status, io.notes,
+                                    io.approvedByOwnerID, io.approvedAt,
                                     COUNT(iol.orderLineID) AS itemsCount
                              FROM InventoryOrder io LEFT JOIN InventoryOrderLine iol
                              ON io.inventoryOrderID=iol.inventoryOrderID

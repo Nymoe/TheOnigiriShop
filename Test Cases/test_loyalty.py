@@ -38,7 +38,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
     def order(self, servings: int = 2, complete: bool = True) -> int:
         order_id = self.inv.create_customer_order({self.recipe: servings}, self.employee)
         if complete:
-            self.inv.complete_customer_order(order_id, self.employee)
+            self.inv.completeOrder(order_id, self.employee)
         return order_id
 
     def test_additive_database_schema_and_original_inventory_unchanged(self):
@@ -53,7 +53,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM Reward').fetchone()[0], 0)
 
     def test_staff_registers_new_walkin_with_one_shared_customer_and_profile(self):
-        acc = self.loyalty.register_customer(self.employee, 'Loyal Member',
+        acc = self.loyalty.register(self.employee, 'Loyal Member',
                    email='loyal@example.com', phone_number='514-555-0199')
         self.assertGreater(acc['loyaltyAccountID'], 0)
         self.assertEqual(acc['pointsBalance'], 0)
@@ -61,13 +61,13 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         self.assertEqual(self.loyalty.retrieve_customer_account(acc['customerID']),
                          {k: v for k, v in acc.items() if k != 'initialPassword'})
         self.assertEqual(self.inv.login(acc['username'], acc['initialPassword'])['userID'], acc['userID'])
-        self.assertEqual(ProfileService(self.path).view_profile(acc['userID']).name, 'Loyal Member')
+        self.assertEqual(ProfileService(self.path).viewProfile(acc['userID']).name, 'Loyal Member')
         self.assertEqual(self.loyalty.find_customers(self.employee, 'loyal@example.com')[0]['customerID'],
                          acc['customerID'])
         self.assertEqual(self.loyalty.find_customers(self.employee, '514-555-0199')[0]['customerID'],
                          acc['customerID'])
         with self.assertRaises(LoyaltyError):
-            self.loyalty.register_customer(self.employee, 'Double', email='LOYAL@example.com')
+            self.loyalty.register(self.employee, 'Double', email='LOYAL@example.com')
 
     def test_existing_customer_enrollment_is_idempotent_and_self_enrollment(self):
         enrolled = self.loyalty.enroll_existing_customer(self.existing_user, self.existing_user)
@@ -82,9 +82,9 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         with self.assertRaises(AccountNotFoundError):
             self.loyalty.retrieve_customer_account(self.existing_customer)
         with self.assertRaises(LoyaltyError):
-            self.loyalty.register_customer(self.employee, 'No Contact')
+            self.loyalty.register(self.employee, 'No Contact')
         with self.assertRaises(LoyaltyError):
-            self.loyalty.register_customer(self.employee, 'Bad email', email='wrong')
+            self.loyalty.register(self.employee, 'Bad email', email='wrong')
         with closing(connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM "User"').fetchone()[0], 3)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM LoyaltyAccount').fetchone()[0], 0)
@@ -92,7 +92,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
     def test_non_staff_cannot_register_walkin_or_record_purchase(self):
         self.loyalty.enroll_existing_customer(self.existing_user, self.existing_user)
         with self.assertRaises(LoyaltyError):
-            self.loyalty.register_customer(self.existing_user, 'Unauthorized', email='bad@example.com')
+            self.loyalty.register(self.existing_user, 'Unauthorized', email='bad@example.com')
         with self.assertRaises(LoyaltyError):
             self.loyalty.process_eligible_purchase(self.existing_user, self.existing_customer, self.order())
         with self.assertRaises(LoyaltyError):
@@ -140,7 +140,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         checkout = self.loyalty.preview_purchase(self.existing_customer, self.order(), reward_id=reward_id)
         self.assertEqual((checkout.previous_balance, checkout.points_redeemed,
                           checkout.points_earned, checkout.new_balance), (20, 10, 15, 25))
-        result = self.loyalty.redeem_reward(self.employee, self.existing_customer,
+        result = self.loyalty.processRedemption(self.employee, self.existing_customer,
                                             checkout.order_id, reward_id)
         self.assertEqual(result['discountAmount'], 5.0)
         self.assertEqual(result['finalAmount'], 15.0)
@@ -180,7 +180,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         self.loyalty.process_eligible_purchase(self.employee, self.existing_customer, order_id)
         with self.assertRaises(DuplicatePurchaseError):
             self.loyalty.process_eligible_purchase(self.employee, self.existing_customer, order_id)
-        other = self.loyalty.register_customer(self.employee, 'New Customer', email='new@example.com')
+        other = self.loyalty.register(self.employee, 'New Customer', email='new@example.com')
         with self.assertRaises(LoyaltyError):
             self.loyalty.process_eligible_purchase(self.employee, other['customerID'], order_id)
 
@@ -237,7 +237,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         self.assertIn('Returning to the Loyalty Program menu', out.getvalue())
 
     def test_custom_password_walkin_and_customer_listing(self):
-        acc = self.loyalty.register_customer(self.employee, 'Visitor', email='visitor@test.com',
+        acc = self.loyalty.register(self.employee, 'Visitor', email='visitor@test.com',
                                              username='visitor-signin', password='custom-pass123')
         self.assertEqual(self.inv.login('visitor-signin', 'custom-pass123')['userID'], acc['userID'])
         self.assertEqual(acc['initialPassword'], 'custom-pass123')
@@ -253,7 +253,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         order_id = self.inv.create_customer_order({self.recipe: 2}, self.employee,
                                                    self.existing_customer)
         with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=[
-                str(order_id), 'c', 'n', 'y']):
+                str(order_id), 'c', 'n', '1', 'y']):
             orders_menu(self.inv, {'userID': self.employee, 'role': 'Employee'})
         self.assertIn('loyalty points earned', out.getvalue())
         self.assertEqual(self.inv.order_details(order_id)['status'], 'Completed')
@@ -274,7 +274,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
             db.commit()
         order_id = self.inv.create_customer_order({self.recipe: 2}, self.employee,
                                                    self.existing_customer)
-        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', '1', 'y']):
+        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', '1', '1', 'y']):
             complete_order_flow(self.inv, {'userID': self.employee, 'role': 'Employee'}, order_id)
         self.assertIn('reward: -$5.00', out.getvalue())
         with closing(connect(self.path)) as db, db:
@@ -298,7 +298,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
     def test_completion_prompts_to_enroll_unenrolled_customer(self):
         order_id = self.inv.create_customer_order({self.recipe: 1}, self.employee,
                                                    self.existing_customer)
-        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', 'y', 'y']):
+        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', 'y', '1', 'y']):
             complete_order_flow(self.inv, {'userID': self.employee, 'role': 'Employee'}, order_id)
         self.assertIn('has not enrolled in loyalty yet', out.getvalue())
         self.assertEqual(self.loyalty.retrieve_customer_account(self.existing_customer)['pointsBalance'], 100)
@@ -315,7 +315,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         self.loyalty.enroll_existing_customer(self.existing_user, self.employee)
         order_id = self.inv.create_customer_order({self.recipe: 1}, self.employee)
         with redirect_stdout(io.StringIO()), patch('builtins.input', side_effect=[
-                str(order_id), 'c', str(self.existing_user), 'y']):
+                str(order_id), 'c', str(self.existing_user), '1', 'y']):
             orders_menu(self.inv, {'userID': self.employee, 'role': 'Employee'})
         self.assertEqual(self.inv.order_details(order_id)['customerID'], self.existing_customer)
         self.assertEqual(self.loyalty.retrieve_customer_account(self.existing_customer)['pointsBalance'], 100)
@@ -330,7 +330,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         with closing(connect(self.path)) as db, db:
             db.execute('UPDATE "Order" SET customerID=? WHERE orderID=?', (self.existing_customer, order_id))
             db.commit()  # Previously linked customer later became inactive.
-        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', 'y']):
+        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', '1', 'y']):
             complete_order_flow(self.inv, {'userID': self.employee, 'role': 'Employee'}, order_id)
         self.assertIn('An Owner can enable it', out.getvalue())
         self.assertIn('No loyalty transaction recorded', out.getvalue())
@@ -341,7 +341,7 @@ class LoyaltyUseCaseTests(unittest.TestCase):
         order_id = self.inv.create_customer_order({self.recipe: 1}, self.employee,
                                                    self.existing_customer)
         self.loyalty.set_loyalty_account_status(self.owner, self.existing_customer, 'Suspended')
-        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', 'y']):
+        with redirect_stdout(io.StringIO()) as out, patch('builtins.input', side_effect=['n', '1', 'y']):
             complete_order_flow(self.inv, {'userID': self.employee, 'role': 'Employee'}, order_id)
         self.assertIn('Loyalty is suspended', out.getvalue())
         self.assertEqual(self.inv.order_details(order_id)['status'], 'Completed')

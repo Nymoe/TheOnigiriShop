@@ -29,7 +29,7 @@ class FeedbackTests(unittest.TestCase):
         self.svc = FeedbackService(self.path)
 
     def test_customer_submit_with_rating_and_staff_review(self):
-        item = self.svc.submit_feedback(self.customer, '  Helpful staff!  ', 5)
+        item = self.svc.submitFeedback(self.customer, '  Helpful staff!  ', 5)
         self.assertEqual(item.feedbackText, 'Helpful staff!')
         self.assertEqual(item.rating, 5)
         self.assertEqual(item.status, 'Submitted')
@@ -43,7 +43,7 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0].customerName, 'Customer')
         self.assertEqual(pending[0].customerUsername, 'customer')
-        result = self.svc.review_feedback(self.employee, item.feedbackID)
+        result = self.svc.reviewFeedback(self.employee, item.feedbackID)
         self.assertEqual(result.status, 'Reviewed')
         self.assertEqual(self.svc.getFeedback(self.owner, item.feedbackID).status, 'Reviewed')
         self.assertEqual(self.svc.view_feedback(self.owner, status='Submitted'), [])
@@ -61,8 +61,8 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(self.svc.reviewFeedback(self.owner, two.feedbackID).status, 'Reviewed')
 
     def test_customers_can_only_see_their_own_submissions(self):
-        first = self.svc.submit_feedback(self.customer, 'First customer')
-        second = self.svc.submit_feedback(self.other, 'Other customer')
+        first = self.svc.submitFeedback(self.customer, 'First customer')
+        second = self.svc.submitFeedback(self.other, 'Other customer')
         self.assertEqual([x.feedbackID for x in self.svc.view_submitted_feedback(self.customer)],
                          [first.feedbackID])
         self.assertEqual([x.feedbackID for x in self.svc.view_submitted_feedback(self.other)],
@@ -70,14 +70,14 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaises(FeedbackError):
             self.svc.view_feedback(self.customer, second.feedbackID)
         with self.assertRaises(FeedbackError):
-            self.svc.review_feedback(self.customer, first.feedbackID)
+            self.svc.reviewFeedback(self.customer, first.feedbackID)
         with self.assertRaises(FeedbackError):
             self.svc.update_status(self.customer, first.feedbackID, 'Reviewed')
 
     def test_employee_owner_cannot_submit_as_customers(self):
         for user in (self.owner, self.employee):
             with self.assertRaises(FeedbackError):
-                self.svc.submit_feedback(user, 'Staff pretending to be customer', 5)
+                self.svc.submitFeedback(user, 'Staff pretending to be customer', 5)
             with self.assertRaises(FeedbackError):
                 self.svc.view_submitted_feedback(user)
         with closing(connect(self.path)) as db, db:
@@ -90,24 +90,24 @@ class FeedbackTests(unittest.TestCase):
         for text, rating in invalid:
             with self.subTest(text=str(text)[:20], rating=rating):
                 with self.assertRaises(FeedbackError):
-                    self.svc.submit_feedback(self.customer, text, rating)
+                    self.svc.submitFeedback(self.customer, text, rating)
         with closing(connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM Feedback').fetchone()[0], 0)
 
     def test_disabled_and_changed_accounts_rechecked_on_every_action(self):
-        item = self.svc.submit_feedback(self.customer, 'Before disabling')
+        item = self.svc.submitFeedback(self.customer, 'Before disabling')
         with closing(connect(self.path)) as db, db:
             db.execute('UPDATE "User" SET accountActive=0 WHERE userID=?', (self.customer,))
             db.commit()
         with self.assertRaises(FeedbackError):
-            self.svc.submit_feedback(self.customer, 'After disabling')
+            self.svc.submitFeedback(self.customer, 'After disabling')
         with self.assertRaises(FeedbackError):
             self.svc.view_submitted_feedback(self.customer)
         with closing(connect(self.path)) as db, db:
             db.execute('UPDATE "User" SET accountActive=0 WHERE userID=?', (self.employee,))
             db.commit()
         with self.assertRaises(FeedbackError):
-            self.svc.review_feedback(self.employee, item.feedbackID)
+            self.svc.reviewFeedback(self.employee, item.feedbackID)
         self.assertEqual(self.svc.view_feedback(self.owner)[0].status, 'Submitted')
 
     def test_failure_to_store_returns_retry_error_and_rolls_back(self):
@@ -116,17 +116,17 @@ class FeedbackTests(unittest.TestCase):
                           BEGIN SELECT RAISE(ABORT, 'simulated write error'); END''')
             db.commit()
         with self.assertRaisesRegex(FeedbackStorageError, 'Please try again'):
-            self.svc.submit_feedback(self.customer, 'Please save me')
+            self.svc.submitFeedback(self.customer, 'Please save me')
         with closing(connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM Feedback').fetchone()[0], 0)
             db.execute('DROP TRIGGER fail_feedback')
             db.commit()
-        self.assertTrue(self.svc.submit_feedback(self.customer, 'Retry works').feedbackID)
+        self.assertTrue(self.svc.submitFeedback(self.customer, 'Retry works').feedbackID)
 
     def test_existing_data_survives_reinitialization_and_profile_loyalty_integration(self):
-        FeedbackService(self.path).submit_feedback(self.customer, 'Original record', 4)
+        FeedbackService(self.path).submitFeedback(self.customer, 'Original record', 4)
         LoyaltyService(self.path)
-        ProfileService(self.path).update_profile(self.customer, {'name': 'Updated Customer'})
+        ProfileService(self.path).updateProfile(self.customer, {'name': 'Updated Customer'})
         self.assertFalse(initialize(self.path))
         svc = FeedbackService(self.path)
         self.assertEqual(svc.view_submitted_feedback(self.customer)[0].feedbackText,
@@ -153,14 +153,14 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual([tuple(row) for row in db.execute(
                 'SELECT userID,username,role FROM "User" ORDER BY userID')], old_users)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM Feedback').fetchone()[0], 0)
-        self.assertEqual(self.svc.submit_feedback(self.customer, 'Works after upgrade').status,
+        self.assertEqual(self.svc.submitFeedback(self.customer, 'Works after upgrade').status,
                          'Submitted')
 
     def test_reset_backups_include_feedback_and_restore_recovers_it(self):
         """An intentional reset clears submissions, but its backup restores them."""
         from demo_tools import reset_database, restore_database
 
-        submitted = self.svc.submit_feedback(self.customer, 'Please retain this review', 4)
+        submitted = self.svc.submitFeedback(self.customer, 'Please retain this review', 4)
         backup = reset_database(self.inv, self.owner, with_demo=False, preserve_accounts=True)
         self.assertTrue(backup.is_file())
         self.assertEqual(self.svc.view_submitted_feedback(self.customer), [])
@@ -172,7 +172,7 @@ class FeedbackTests(unittest.TestCase):
     def test_customer_history_prevents_accidental_account_deletion(self):
         from user_management_service import UserManagementService
         from inventory_service import InventoryError
-        self.svc.submit_feedback(self.customer, 'Retain my feedback history')
+        self.svc.submitFeedback(self.customer, 'Retain my feedback history')
         with self.assertRaises(InventoryError):
             UserManagementService(self.path).delete_account(self.owner, self.customer)
         self.assertEqual(len(self.svc.view_submitted_feedback(self.customer)), 1)
@@ -189,7 +189,7 @@ class FeedbackTests(unittest.TestCase):
     def test_not_found_bad_status_and_bad_id(self):
         for feedback_id in (0, -1, True, '1'):
             with self.assertRaises(FeedbackError):
-                self.svc.review_feedback(self.owner, feedback_id)
+                self.svc.reviewFeedback(self.owner, feedback_id)
         with self.assertRaises(FeedbackError):
             self.svc.getFeedback(self.owner, 404)
         with self.assertRaises(FeedbackError):
@@ -230,12 +230,12 @@ class FeedbackTests(unittest.TestCase):
 
     def test_multiline_comments_are_saved_and_displayed(self):
         note = 'Great service!\nPlease add more vegetarian choices.\tThank you.'
-        item = self.svc.submit_feedback(self.customer, note, 4)
+        item = self.svc.submitFeedback(self.customer, note, 4)
         self.assertEqual(item.feedbackText, note)
         self.assertTrue(item.validateFeedback())
 
     def test_staff_can_cancel_review_using_zero_or_blank(self):
-        item = self.svc.submit_feedback(self.customer, 'Keep this unread')
+        item = self.svc.submitFeedback(self.customer, 'Keep this unread')
         staff = self.inv.login('employee', 'employee12345')
         for cancel in ('0', ''):
             output = StringIO()
@@ -247,7 +247,7 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(self.svc.getFeedback(self.owner, item.feedbackID).status, 'Submitted')
 
     def test_invalid_review_id_explains_how_to_cancel(self):
-        self.svc.submit_feedback(self.customer, 'Test entry')
+        self.svc.submitFeedback(self.customer, 'Test entry')
         staff = self.inv.login('employee', 'employee12345')
         output = StringIO()
         with patch('inventory_cli.prompt', side_effect=['6', '2', 'not-an-id', '0', '0', '23']), \
@@ -269,8 +269,8 @@ class FeedbackTests(unittest.TestCase):
              patch('builtins.input', return_value=''), redirect_stdout(output):
             menu(self.inv, customer)
         self.assertIn('You have not submitted feedback yet', output.getvalue())
-        record = self.svc.submit_feedback(self.customer, 'Already processed')
-        self.svc.review_feedback(self.owner, record.feedbackID)
+        record = self.svc.submitFeedback(self.customer, 'Already processed')
+        self.svc.reviewFeedback(self.owner, record.feedbackID)
         output = StringIO()
         with patch('inventory_cli.prompt', side_effect=['6', '2', '0', '23']), \
              patch('builtins.input', return_value=''), redirect_stdout(output):
@@ -285,7 +285,7 @@ class FeedbackTests(unittest.TestCase):
             db.execute('DELETE FROM Customer WHERE userID=?', (self.other,))
             db.commit()
         with self.assertRaisesRegex(FeedbackError, 'Ask an Owner'):
-            self.svc.submit_feedback(self.other, 'Missing customer subtype')
+            self.svc.submitFeedback(self.other, 'Missing customer subtype')
         with closing(connect(self.path)) as db, db:
             customer_id = db.execute('SELECT customerID FROM Customer WHERE userID=?',
                                      (self.customer,)).fetchone()[0]
@@ -297,7 +297,7 @@ class FeedbackTests(unittest.TestCase):
         from inventory_service import InventoryError
         from user_management_service import UserManagementService
         manager = UserManagementService(self.path)
-        item = self.svc.submit_feedback(self.customer, 'Keep for future owner review')
+        item = self.svc.submitFeedback(self.customer, 'Keep for future owner review')
         with self.assertRaisesRegex(InventoryError, 'Customer has saved feedback'):
             manager.change_role(self.owner, self.customer, 'Employee')
         self.assertEqual(manager.get_account(self.owner, self.customer)['role'], 'Customer')
@@ -324,9 +324,9 @@ class FeedbackTests(unittest.TestCase):
         self.assertFalse(self.svc.view_submitted_feedback(self.customer))
 
     def test_nonexistent_and_reviewed_ids_have_clear_guidance(self):
-        self.svc.submit_feedback(self.customer, 'Needs review')
-        reviewed = self.svc.submit_feedback(self.customer, 'Already reviewed')
-        self.svc.review_feedback(self.owner, reviewed.feedbackID)
+        self.svc.submitFeedback(self.customer, 'Needs review')
+        reviewed = self.svc.submitFeedback(self.customer, 'Already reviewed')
+        self.svc.reviewFeedback(self.owner, reviewed.feedbackID)
         staff = self.inv.login('owner', 'owner12345')
         output = StringIO()
         with patch('inventory_cli.prompt', side_effect=['6', '2', str(reviewed.feedbackID),

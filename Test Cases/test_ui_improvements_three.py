@@ -81,7 +81,7 @@ class ImprovementsThreeTests(unittest.TestCase):
         svc=self.app.svc
         iid=svc.add_ingredient('Rice','g',20,1,self.owner)
         rid=svc.add_recipe('Rice dish',5);svc.set_recipe_ingredient(rid,iid,1)
-        oid=svc.create_customer_order({rid:1},self.owner);svc.complete_customer_order(oid,self.owner)
+        oid=svc.create_customer_order({rid:1},self.owner);svc.completeOrder(oid,self.owner)
         self.assertEqual(DetailService(self.app.db_path).order(oid)[0]['completedBy'],'Owner')
         win=self.app.open_record('Orders',oid);self.app.update()
         footer=win.winfo_children()[0]
@@ -97,7 +97,7 @@ class ImprovementsThreeTests(unittest.TestCase):
         history=[{'date':f'2026-11-{day:02d}','value':day*10} for day in (1,2,3)]
         prediction=TrendPrediction(BusinessData('Financial',self.app.db_path))
         prediction.generate_prediction(history)
-        self.assertTrue(self.app.show_trend_chart(history,prediction,title='Revenue',ylabel='Revenue (CAD)'))
+        self.assertTrue(self.app.display_graph(history,prediction,title='Revenue',ylabel='Revenue (CAD)'))
         self.app.update()
         figure=self.app.trend_figure;figure.canvas.draw()
         bounds=figure.axes[0].yaxis.label.get_window_extent(figure.canvas.get_renderer())
@@ -117,29 +117,30 @@ class ImprovementsThreeTests(unittest.TestCase):
         self.assertEqual(self.app.table_controls['direction'].get(),'Descending')
         self.app.show_page('Inventory')
         self.app.after(220,self.app.quit);self.app.mainloop()
-        self.assertEqual(self.app.nav_indicator.winfo_y(),self.app.nav_buttons['Inventory'].winfo_y())
-        self.assertEqual(self.app.nav_indicator.winfo_width(),self.app.nav_buttons['Inventory'].winfo_width())
-        self.assertEqual(self.app.nav_highlight.itemcget(self.app.nav_text_ids['Inventory'],'text'),'Inventory')
+        nav=self.app.nav_canvas
+        self.assertEqual(nav.highlight_top,nav.row_top('Inventory'))
+        self.assertEqual(nav.itemcget(nav.labels['Inventory'],'text'),'Inventory')
 
     def test_highlight_reveals_stationary_bold_labels_in_both_directions(self):
         from tkinter import font
-        from types import SimpleNamespace
         self.app.show_page('Dashboard');self.app.update()
-        first=self.app.nav_buttons['Dashboard'];last=self.app.nav_buttons['Inventory']
-        start,end=first.winfo_y(),last.winfo_y()
-        for top in (start,(start+end)//2,end,(start+end)//2,start):
-            self.app._position_nav_highlight(top,first.winfo_height());self.app.update_idletasks()
-            for name,button in self.app.nav_buttons.items():
-                item=self.app.nav_text_ids[name]
-                x,y=self.app.nav_highlight.coords(item)
-                self.assertEqual(x,17)
-                self.assertEqual(y+top,button.winfo_y()+button.winfo_height()/2)
-                self.assertEqual(font.Font(font=button.cget('font')).actual('weight'),'normal')
-                self.assertEqual(font.Font(font=self.app.nav_highlight.itemcget(item,'font')).actual('weight'),'bold')
-        self.app._position_nav_highlight(end,last.winfo_height());self.app.update_idletasks()
-        with patch.object(self.app,'navigate') as navigate:
-            self.app._click_nav_highlight(SimpleNamespace(y=last.winfo_height()//2))
-            navigate.assert_called_once_with('Inventory')
+        nav=self.app.nav_canvas
+        labels={name:nav.coords(item) for name,item in nav.labels.items()}
+        shape=nav._selection
+        for page in ('Dashboard','Inventory','Orders','Inventory','Dashboard'):
+            top=nav.row_top(page)
+            nav.highlight(top)
+            self.app.update_idletasks()
+            self.assertEqual(nav._selection,shape)
+            self.assertEqual(nav.coords(shape)[1],top)
+            for name,item in nav.labels.items():
+                self.assertEqual(nav.coords(item),labels[name])
+                weight=font.Font(root=nav,font=nav.itemcget(item,'font')).actual('weight')
+                self.assertEqual(weight,'bold' if name==page else 'normal')
+        clicked=[]
+        with patch.object(nav,'_select',side_effect=clicked.append):
+            nav.event_generate('<Button-1>',x=30,y=nav.row_top('Inventory')+7)
+        self.assertEqual(clicked,['Inventory'])
 
     def test_filter_heights_and_full_width_order_columns(self):
         from desktop_app import OrderComposer
@@ -154,7 +155,13 @@ class ImprovementsThreeTests(unittest.TestCase):
         def inspect(dialog):
             dialog.update()
             row=dialog.recipe_rows[1]
-            self.assertEqual([c.grid_info()['column'] for c in row.winfo_children()],[0,1,2])
+            children = row.winfo_children()
+            photos = [widget for widget in children if isinstance(widget, tk.Label) and widget.cget('image')]
+            quantities = [widget for widget in children if isinstance(widget, tk.Spinbox)]
+            self.assertEqual([widget.grid_info()['column'] for widget in photos], [0])
+            self.assertEqual([widget.grid_info()['column'] for widget in quantities], [2])
+            self.assertEqual([widget.grid_info()['column'] for widget in children
+                              if widget not in photos + quantities], [1, 1])
             self.assertEqual(row.winfo_width(),row.master.master.winfo_width())
             dialog.destroy()
         with patch.object(self.app,'wait_window',side_effect=inspect):

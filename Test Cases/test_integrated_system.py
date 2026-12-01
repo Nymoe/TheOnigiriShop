@@ -53,10 +53,10 @@ class IntegratedSystemTests(unittest.TestCase):
         self.payroll.enter_hours(self.owner_id, payroll_id, self.employee_record_id, 40, 2)
         self.assertEqual(self.payroll.check_hours(self.owner_id, payroll_id), [])
         self.assertEqual(self.payroll.calculate(self.owner_id, payroll_id).totalAmount, 860)
-        self.payroll.approve(self.owner_id, payroll_id)
+        self.payroll.approvePayroll(self.owner_id, payroll_id)
         transaction_id = self.payroll.record_expense(self.owner_id, payroll_id)
 
-        updated = ProfileService(self.db_path).update_profile(
+        updated = ProfileService(self.db_path).updateProfile(
             self.customer_user_id, {'email': 'customer@example.test'})
         self.assertEqual(updated.email, 'customer@example.test')
 

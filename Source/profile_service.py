@@ -115,7 +115,7 @@ class Profile:
     role: str
     email: str | None
 
-    def validate_changes(self, changes: Mapping[str, object]) -> 'Profile':
+    def validateChanges(self, changes: Mapping[str, object]) -> 'Profile':
         """Validate editable data without touching stored state."""
         unknown = set(changes) - _EDITABLE_FIELDS
         if unknown:
@@ -133,8 +133,8 @@ class Profile:
         )
 
     # Persistence belongs to ProfileService; this model validates candidate changes.
-    def update_profile(self, changes: Mapping[str, object]) -> 'Profile':
-        return self.validate_changes(changes)
+    def updateProfile(self, changes: Mapping[str, object]) -> 'Profile':
+        return self.validateChanges(changes)
 
 
 class ProfileService:
@@ -166,14 +166,14 @@ class ProfileService:
             version=row['version'], username=row['username'], role=row['role'], email=row['email'],
         )
 
-    def view_profile(self, current_user_id: int) -> Profile:
+    def viewProfile(self, current_user_id: int) -> Profile:
         """Return the signed-in user's profile without changing stored data."""
         current_user_id = _valid_user_id(current_user_id)
         with closing(connect(self.db_path)) as db:
             return self._fetch(db, current_user_id)
 
-    def update_profile(self, current_user_id: int, changes: Mapping[str, object],
-                       *, expected_version: int | None = None) -> Profile:
+    def updateProfile(self, current_user_id: int, changes: Mapping[str, object],
+                      *, expected_version: int | None = None) -> Profile:
         """Validate and update profile data and shared User details together.
 
         When expected_version is supplied (as it is by the CLI), stale forms
@@ -191,7 +191,7 @@ class ProfileService:
             existing = self._fetch(db, current_user_id)
             if expected_version is not None and existing.version != expected_version:
                 raise ProfileConflictError('Profile changed since you opened it. View it again before editing.')
-            updated = existing.update_profile(changes)
+            updated = existing.updateProfile(changes)
             db.execute('''
                 UPDATE Profile SET name=?, phoneNumber=?, dateOfBirth=?, version=version+1
                 WHERE userID=?

@@ -35,12 +35,18 @@ class Accessibility:
         app.bind_all('<Control-Shift-R>',lambda e:self.read_focus(),add='+')
         app.bind_all('<Control-Shift-S>',lambda e:self.stop_speech(),add='+')
 
-    def queue(self,_event=None):
+    def queue(self,event=None):
+        if event is not None:
+            widget=event.widget
+            settings=(self.options['text_size'],self.options['cursor'])
+            if getattr(widget,'_decoration',False) or getattr(widget,'_a11y_prepared',None)==settings:
+                return
         if self._pending is None:self._pending=self.app.after_idle(self.apply)
 
     def apply(self):
         self._pending=None
-        scale=self.options['text_size']/100
+        settings_key=(self.options['text_size'],self.options['cursor'])
+        scale=settings_key[0]/100
         from desktop_widgets import modern_checkbuttons
         modern_checkbuttons(self.app,self.app._dropdown_palette,scale)
         style=ttk.Style(self.app)
@@ -49,6 +55,7 @@ class Accessibility:
         style.configure('POS.Treeview.Heading',font=('Segoe UI',round(10*scale),'bold'))
         style.configure('Dropdown.Treeview',rowheight=max(32,tkfont.nametofont('ShopDropdownFont',root=self.app).metrics('linespace')+11))
         def visit(widget):
+            if getattr(widget,'_decoration',False):return
             try:
                 if hasattr(widget,'_notice_base_height'):
                     height=round(widget._notice_base_height*scale)
@@ -68,6 +75,7 @@ class Accessibility:
                     if not hasattr(widget,'_a11y_cursor'):widget._a11y_cursor=widget.cget('cursor')
                     cursor={'Standard':widget._a11y_cursor,'Crosshair':'crosshair','Hand':'hand2'}[self.options['cursor']]
                     if widget.cget('cursor')!=cursor:widget.configure(cursor=cursor)
+                widget._a11y_prepared=settings_key
                 for child in widget.winfo_children():visit(child)
             except tk.TclError:pass
         visit(self.app)

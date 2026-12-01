@@ -82,7 +82,7 @@ class DemoDatasetTests(unittest.TestCase):
         populate_demo_data(self.shop, self.owner)
         before = (self._count('Order'), self._count('InventoryTransaction'),
                   self._count('AccountingTransaction'))
-        with patch('demo_tools.post_source_transaction', side_effect=sqlite3.IntegrityError('test failure')):
+        with patch('demo_tools.postTransaction', side_effect=sqlite3.IntegrityError('test failure')):
             with self.assertRaises(sqlite3.IntegrityError):
                 populate_trend_history(self.shop, self.owner)
         self.assertEqual((self._count('Order'), self._count('InventoryTransaction'),
@@ -134,7 +134,7 @@ class DemoDatasetTests(unittest.TestCase):
             eid = db.execute('SELECT employeeID FROM Employee WHERE userID=?',
                              (self.employee,)).fetchone()[0]
         PayrollService(self.path).set_hourly_rate(self.owner, eid, 20)
-        with patch('demo_tools.post_source_transaction', side_effect=sqlite3.IntegrityError('posting failed')):
+        with patch('demo_tools.postTransaction', side_effect=sqlite3.IntegrityError('posting failed')):
             with self.assertRaises(sqlite3.IntegrityError):
                 populate_payroll_activity(self.shop, self.owner)
         self.assertEqual(self._count('Payroll'), 0)

@@ -30,7 +30,7 @@ class ProfileUseCaseTests(unittest.TestCase):
                                          (self.customer_id, 'customer', 'Customer')):
             self.assertEqual(self.inventory.login(username, 'password-' +
                              {'owner':'owner','employee':'staff','customer':'customer'}[username])['userID'], identity)
-            p = self.profiles.view_profile(identity)
+            p = self.profiles.viewProfile(identity)
             self.assertEqual(p.role, role)
             self.assertTrue(p.profile_id)
             self.assertEqual(p.user_id, identity)
@@ -44,13 +44,13 @@ class ProfileUseCaseTests(unittest.TestCase):
                            ('another', self.customer_id, 'Duplicate'))
 
     def test_view_only_never_changes_data(self):
-        before = self.profiles.view_profile(self.employee_id)
-        self.assertEqual(before, self.profiles.view_profile(self.employee_id))
+        before = self.profiles.viewProfile(self.employee_id)
+        self.assertEqual(before, self.profiles.viewProfile(self.employee_id))
         self.assertEqual(before.version, 0)
 
     def test_profile_edit_is_persistent_and_syncs_shared_user_name(self):
-        before = self.profiles.view_profile(self.owner_id)
-        after = self.profiles.update_profile(self.owner_id, {
+        before = self.profiles.viewProfile(self.owner_id)
+        after = self.profiles.updateProfile(self.owner_id, {
             'name': '  Updated Owner  ', 'phoneNumber': '+1 (514) 555-0134',
             'dateOfBirth': '2000-08-15'
         }, expected_version=before.version)
@@ -60,23 +60,23 @@ class ProfileUseCaseTests(unittest.TestCase):
         self.assertEqual(after.version, before.version + 1)
         self.assertEqual(after.profile_id, before.profile_id)
         self.assertEqual(self.inventory.login('owner', 'password-owner')['name'], 'Updated Owner')
-        self.assertEqual(ProfileService(self.path).view_profile(self.owner_id), after)
-        self.assertEqual(self.profiles.view_profile(self.employee_id).name, 'Shop Employee')
-        self.assertEqual(self.profiles.view_profile(self.customer_id).name, 'A Customer')
+        self.assertEqual(ProfileService(self.path).viewProfile(self.owner_id), after)
+        self.assertEqual(self.profiles.viewProfile(self.employee_id).name, 'Shop Employee')
+        self.assertEqual(self.profiles.viewProfile(self.customer_id).name, 'A Customer')
 
     def test_optional_fields_may_be_cleared_but_identity_fields_are_read_only(self):
-        self.profiles.update_profile(self.customer_id, {'phoneNumber': '514-555-0112',
+        self.profiles.updateProfile(self.customer_id, {'phoneNumber': '514-555-0112',
                                                           'dateOfBirth': '1998-02-04'})
-        p = self.profiles.update_profile(self.customer_id, {'phoneNumber': '', 'dateOfBirth': ''})
+        p = self.profiles.updateProfile(self.customer_id, {'phoneNumber': '', 'dateOfBirth': ''})
         self.assertIsNone(p.phone_number)
         self.assertIsNone(p.date_of_birth)
         for key in ('username', 'role', 'userID', 'profileID', 'passwordHash'):
             with self.subTest(key=key), self.assertRaises(ProfileError):
-                self.profiles.update_profile(self.customer_id, {key: 'illegal'})
-        self.assertEqual(self.profiles.view_profile(self.customer_id).username, 'customer')
+                self.profiles.updateProfile(self.customer_id, {key: 'illegal'})
+        self.assertEqual(self.profiles.viewProfile(self.customer_id).username, 'customer')
 
     def test_invalid_entries_reject_all_changes_without_changing_existing_data(self):
-        before = self.profiles.view_profile(self.employee_id)
+        before = self.profiles.viewProfile(self.employee_id)
         bad = (
             {'name': ''}, {'name': 'a' * 121}, {'phoneNumber': 'abc'},
             {'phoneNumber': '123'}, {'dateOfBirth': 'not-a-date'},
@@ -86,39 +86,39 @@ class ProfileUseCaseTests(unittest.TestCase):
         )
         for change in bad:
             with self.subTest(change=change), self.assertRaises(ProfileError):
-                self.profiles.update_profile(self.employee_id, change)
-            self.assertEqual(self.profiles.view_profile(self.employee_id), before)
+                self.profiles.updateProfile(self.employee_id, change)
+            self.assertEqual(self.profiles.viewProfile(self.employee_id), before)
 
     def test_stale_profile_update_is_prevented(self):
-        displayed = self.profiles.view_profile(self.owner_id)
-        self.profiles.update_profile(self.owner_id, {'name': 'First Update'},
+        displayed = self.profiles.viewProfile(self.owner_id)
+        self.profiles.updateProfile(self.owner_id, {'name': 'First Update'},
                                      expected_version=displayed.version)
         with self.assertRaises(ProfileConflictError):
-            self.profiles.update_profile(self.owner_id, {'name': 'Stale Update'},
+            self.profiles.updateProfile(self.owner_id, {'name': 'Stale Update'},
                                          expected_version=displayed.version)
-        self.assertEqual(self.profiles.view_profile(self.owner_id).name, 'First Update')
+        self.assertEqual(self.profiles.viewProfile(self.owner_id).name, 'First Update')
 
     def test_missing_profile_error_is_explicit(self):
         with closing(connect(self.path)) as db, db:
             db.execute('DELETE FROM Profile WHERE userID=?', (self.employee_id,))
             db.commit()
         with self.assertRaises(ProfileNotFoundError):
-            self.profiles.view_profile(self.employee_id)
+            self.profiles.viewProfile(self.employee_id)
         with self.assertRaises(ProfileNotFoundError):
-            self.profiles.update_profile(self.employee_id, {'name': 'Try Again'})
+            self.profiles.updateProfile(self.employee_id, {'name': 'Try Again'})
         with self.assertRaises(ProfileError):
-            self.profiles.view_profile(-1)
+            self.profiles.viewProfile(-1)
 
     def test_database_failure_rolls_back_profile_and_user_together(self):
-        before = self.profiles.view_profile(self.owner_id)
+        before = self.profiles.viewProfile(self.owner_id)
         with closing(connect(self.path)) as db, db:
             db.execute('''CREATE TRIGGER reject_name BEFORE UPDATE OF name ON "User"
                           BEGIN SELECT RAISE(ABORT, 'simulated User table failure'); END''')
             db.commit()
         with self.assertRaises(sqlite3.DatabaseError):
-            self.profiles.update_profile(self.owner_id,
+            self.profiles.updateProfile(self.owner_id,
                                          {'name': 'Should Never Commit', 'phoneNumber': '514-555-0123'})
-        self.assertEqual(self.profiles.view_profile(self.owner_id), before)
+        self.assertEqual(self.profiles.viewProfile(self.owner_id), before)
         self.assertEqual(self.inventory.login('owner', 'password-owner')['name'], 'Shop Owner')
 
     def test_legacy_users_get_profiles_without_overwriting_existing_data(self):
@@ -127,33 +127,33 @@ class ProfileUseCaseTests(unittest.TestCase):
                        (888, 'Imported Customer', 'imported'))
             db.commit()
         ProfileService(self.path)  # additive migration on initialization
-        a = self.profiles.view_profile(888)
+        a = self.profiles.viewProfile(888)
         self.assertEqual(a.name, 'Imported Customer')
         ProfileService(self.path)
-        self.assertEqual(self.profiles.view_profile(888).profile_id, a.profile_id)
-        self.assertEqual(self.profiles.view_profile(self.owner_id).name, 'Shop Owner')
+        self.assertEqual(self.profiles.viewProfile(888).profile_id, a.profile_id)
+        self.assertEqual(self.profiles.viewProfile(self.owner_id).name, 'Shop Owner')
 
     def test_reset_preserves_login_linked_profiles_and_restore(self):
-        original = self.profiles.update_profile(self.customer_id,
+        original = self.profiles.updateProfile(self.customer_id,
                                                  {'phoneNumber': '+1 514 555 0101', 'dateOfBirth': '2003-09-15'})
-        self.profiles.update_profile(self.owner_id, {'name': 'Owner Renamed'})
+        self.profiles.updateProfile(self.owner_id, {'name': 'Owner Renamed'})
         backup = reset_database(self.inventory, self.owner_id, with_demo=False)
         self.assertTrue(backup.exists())
-        self.assertEqual(self.profiles.view_profile(self.customer_id), original)
-        self.assertEqual(self.profiles.view_profile(self.owner_id).name, 'Owner Renamed')
+        self.assertEqual(self.profiles.viewProfile(self.customer_id), original)
+        self.assertEqual(self.profiles.viewProfile(self.owner_id).name, 'Owner Renamed')
         self.assertEqual(self.inventory.login('customer', 'password-customer')['role'], 'Customer')
-        self.profiles.update_profile(self.customer_id, {'phoneNumber': '514-555-0199'})
+        self.profiles.updateProfile(self.customer_id, {'phoneNumber': '514-555-0199'})
         restore_database(self.inventory, self.owner_id, backup)
-        self.assertEqual(self.profiles.view_profile(self.customer_id), original)
+        self.assertEqual(self.profiles.viewProfile(self.customer_id), original)
 
     def test_user_cancel_from_cli_discards_unsaved_changes(self):
         from inventory_cli import profile_menu
         user = self.inventory.login('employee', 'password-staff')
-        before = self.profiles.view_profile(self.employee_id)
+        before = self.profiles.viewProfile(self.employee_id)
         with patch('inventory_cli.confirm', side_effect=[True, False]), \
              patch('builtins.input', side_effect=['Revised Name', '', '', '']):
             profile_menu(self.profiles, user)
-        self.assertEqual(self.profiles.view_profile(self.employee_id), before)
+        self.assertEqual(self.profiles.viewProfile(self.employee_id), before)
 
     def test_cli_profile_edit_success(self):
         from inventory_cli import profile_menu
@@ -161,7 +161,7 @@ class ProfileUseCaseTests(unittest.TestCase):
         with patch('inventory_cli.confirm', side_effect=[True, True]), \
              patch('builtins.input', side_effect=['Staff Revised', '', '5145550144', '1997-05-09']):
             profile_menu(self.profiles, user)
-        self.assertEqual(self.profiles.view_profile(self.employee_id).name, 'Staff Revised')
+        self.assertEqual(self.profiles.viewProfile(self.employee_id).name, 'Staff Revised')
         self.assertEqual(user['name'], 'Staff Revised')
 
     def test_customer_menu_rejects_inventory_admin_options(self):

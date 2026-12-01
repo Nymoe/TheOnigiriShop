@@ -137,6 +137,20 @@ class AccountingTransaction:
 
 
 @dataclass
+class PayStub:
+    issuedDate: str
+    netAmount: float
+
+    def generate(self, db, entry_id: int, content: str) -> str:
+        db.execute("""INSERT INTO PayStub(entryID, issuedDate, netAmount, content)
+                      VALUES (?, ?, ?, ?) ON CONFLICT(entryID) DO NOTHING""",
+                   (entry_id, self.issuedDate, self.netAmount, content))
+        issued = db.execute("SELECT * FROM PayStub WHERE entryID=?", (entry_id,)).fetchone()
+        return (f"Pay stub #{issued['payStubID']} | Issued: {issued['issuedDate']}\n"
+                f"{issued['content']}")
+
+
+@dataclass
 class Payroll:
     """One payroll run, identified by its pay date."""
 

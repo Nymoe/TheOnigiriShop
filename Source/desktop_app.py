@@ -1,12 +1,12 @@
 """The Onigiri Shop desktop UI. Uses the existing, shared application services.
 
 Launch from the project folder: python Source/desktop_app.py
-This prototype does NOT collect/process payments or settle loyalty discounts.
+Checkout records payments received outside the application.
 """
 from __future__ import annotations
 
 from datetime import datetime, date
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from contextlib import redirect_stdout
 from functools import wraps
 from io import StringIO
@@ -18,10 +18,10 @@ from statistics import mean
 import tkinter as tk
 from tkinter import ttk, messagebox, font as tkfont
 
-from desktop_widgets import AutoScrollbar, SmoothCombobox, scroll_if_needed, display_datetime, EST, title_label, hover_button, button_colors, table_hover, rounded_scroll, darken_color, modern_controls, selection_action, password_entry, RoundedFrame, RoundedControls
+from desktop_widgets import AutoScrollbar, SmoothCombobox, bind_view_wheel, scroll_if_needed, display_datetime, EST, title_label, hover_button, button_colors, table_hover, rounded_scroll, darken_color, modern_controls, selection_action, password_entry, RoundedFrame, RoundedControls, SidebarNavigation
 from user_identity_service import role_id, user_id_for_role
 from inventory_db import DEFAULT_DB
-from inventory_service import InventoryService, InventoryError, _ident
+from inventory_service import InventoryService, InventoryError, NO_PAYMENT_DUE, PAYMENT_METHODS, _ident
 from profile_service import ProfileService, ProfileError
 from user_management_service import UserManagementService
 from loyalty_service import LoyaltyService, LoyaltyError, AccountNotFoundError
@@ -33,7 +33,7 @@ from accounting_service import AccountingLedger, AccountingTransaction
 from feedback_service import FeedbackService
 from payroll_service import PayrollService
 from trend_prediction_service import (BusinessData, IngredientData, TrendPrediction,
-                                      plot_prediction_chart)
+                                      display_graph, ingredient_calendar_rate)
 from sample_users import load_sample_users
 from appearance_preferences import ThemePreferences, THEMES, DEFAULT_THEME
 from application_paths import asset_path
@@ -53,6 +53,13 @@ def set_palette(name: str) -> None:
 set_palette(DEFAULT_THEME)
 
 FONT = 'Segoe UI'
+PAGE_INSET = 20
+ACTION_GAP = 8
+SUMMARY_GAP = 12
+
+
+def action_columns(width):
+    return 1 if width < 470 else 2 if width < 800 else 3
 
 
 def database_path() -> Path:
@@ -112,14 +119,134 @@ def popup_exists(window):
     except tk.TclError:return False
 
 
+def mount_popup_header(window):
+    """Use the dialog surface for the title bar and retain its close protocol."""
+    if hasattr(window,'_popup_header'):return
+    background=window.cget('bg')
+    header=tk.Frame(window,bg=background,height=32)
+    window._popup_header=header
+    header.pack_propagate(False)
+    first=next(iter(window.pack_slaves()),None)
+    header.pack(fill='x',**({'before':first} if first else {}))
+
+    def close():
+        handler=window.protocol('WM_DELETE_WINDOW')
+        if handler:window.tk.call(handler)
+        else:window.destroy()
+
+    rgb=tuple(value//257 for value in window.winfo_rgb(background))
+    dark=sum(rgb)<384
+    def shade(amount):
+        endpoint=255 if dark else 0
+        return '#'+''.join(f'{round(channel+(endpoint-channel)*amount):02x}' for channel in rgb)
+    hover=shade(.15 if dark else .08)
+    pressed=shade(.07 if dark else .19)
+    icon=tk.PhotoImage(master=header,width=16,height=16)
+    for i in range(3,12):
+        icon.put(INK,to=(i,i,i+2,i+2))
+        icon.put(INK,to=(14-i,i,16-i,i+2))
+    button=tk.Button(header,image=icon,command=close,bg=background,
+                     activebackground=hover,relief='flat',overrelief='flat',
+                     bd=0,padx=0,pady=0,highlightthickness=0)
+    button._round_radius=1
+    button._close_image=icon
+    button.accessible_name='Close window'
+    button.place(relx=1,y=0,anchor='ne',width=32,relheight=1)
+    def paint(color):
+        button.configure(bg=color,activebackground=color)
+
+    def release(event):
+        inside=0<=event.x<button.winfo_width() and 0<=event.y<button.winfo_height()
+        paint(hover if inside else background)
+
+    button.bind('<Enter>',lambda _:paint(hover),add='+')
+    button.bind('<Leave>',lambda _:paint(background),add='+')
+    button.bind('<ButtonPress-1>',lambda _:paint(pressed),add='+')
+    button.bind('<ButtonRelease-1>',release,add='+')
+    button.bind('<Return>',lambda _:(close(),'break')[1])
+    def start(event):
+        header._drag=(event.x_root-window.winfo_x(),event.y_root-window.winfo_y())
+    def drag(event):
+        x,y=header._drag
+        window.geometry(f'{event.x_root-x:+d}{event.y_root-y:+d}')
+    header.bind('<ButtonPress-1>',start)
+    header.bind('<B1-Motion>',drag)
+
+
+def hide_native_popup_caption(window):
+    import ctypes
+    from ctypes import wintypes
+    user32=ctypes.WinDLL('user32')
+    user32.GetParent.argtypes=[wintypes.HWND]
+    user32.GetParent.restype=wintypes.HWND
+    user32.GetWindowLongW.argtypes=[wintypes.HWND,ctypes.c_int]
+    user32.SetWindowLongW.argtypes=[wintypes.HWND,ctypes.c_int,ctypes.c_long]
+    user32.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,
+                                 ctypes.c_int,ctypes.c_int,wintypes.UINT]
+    user32.GetClientRect.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.RECT)]
+    hwnd=user32.GetParent(window.winfo_id())
+    before=wintypes.RECT()
+    user32.GetClientRect(hwnd,ctypes.byref(before))
+    style=user32.GetWindowLongW(hwnd,-16)
+    user32.SetWindowLongW(hwnd,-16,style & ~0x00C00000)  # WS_CAPTION
+
+    # Extend the client area into the visible top resize frame so the close
+    # button can meet the top edge. Keep the one-pixel window border.
+    comctl32=ctypes.WinDLL('comctl32')
+    subclass_type=ctypes.WINFUNCTYPE(ctypes.c_ssize_t,wintypes.HWND,wintypes.UINT,
+                                    wintypes.WPARAM,wintypes.LPARAM,ctypes.c_size_t,ctypes.c_size_t)
+    comctl32.SetWindowSubclass.argtypes=[wintypes.HWND,subclass_type,ctypes.c_size_t,ctypes.c_size_t]
+    comctl32.RemoveWindowSubclass.argtypes=[wintypes.HWND,subclass_type,ctypes.c_size_t]
+    comctl32.DefSubclassProc.argtypes=[wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM]
+    comctl32.DefSubclassProc.restype=ctypes.c_ssize_t
+
+    @subclass_type
+    def popup_frame(handle,message,wparam,lparam,subclass_id,_data):
+        if message==0x0083:  # WM_NCCALCSIZE
+            bounds=ctypes.cast(lparam,ctypes.POINTER(wintypes.RECT)).contents
+            top=bounds.top
+            result=comctl32.DefSubclassProc(handle,message,wparam,lparam)
+            bounds.top=min(bounds.top,top+1)
+            return result
+        if message==0x0082:  # WM_NCDESTROY
+            comctl32.RemoveWindowSubclass(handle,popup_frame,subclass_id)
+        result=comctl32.DefSubclassProc(handle,message,wparam,lparam)
+        if message==0x0084 and result==1:  # WM_NCHITTEST, HTCLIENT
+            x=ctypes.c_short(lparam & 0xffff).value
+            y=ctypes.c_short((lparam >> 16) & 0xffff).value
+            rect=wintypes.RECT()
+            user32.GetWindowRect(handle,ctypes.byref(rect))
+            if rect.top<=y<rect.top+7 and x<rect.right-40:
+                return 12  # HTTOP
+        return result
+
+    if comctl32.SetWindowSubclass(hwnd,popup_frame,1,0):
+        window._popup_frame_callback=popup_frame
+    user32.SetWindowPos(hwnd,None,0,0,0,0,0x37)  # FRAMECHANGED, keep placement
+    # Removing the caption increases the client area. Preserve the content
+    # dimensions already settled for the first map, including on high DPI.
+    client=wintypes.RECT();outer=wintypes.RECT()
+    user32.GetClientRect(hwnd,ctypes.byref(client))
+    user32.GetWindowRect(hwnd,ctypes.byref(outer))
+    width=outer.right-outer.left+before.right-client.right
+    height=outer.bottom-outer.top+before.bottom-client.bottom
+    user32.SetWindowPos(hwnd,None,0,0,width,height,0x16)  # Keep position and Z order
+
+
 def present_popup(window,parent):
     """Map only after fonts, requested sizes and final placement are settled."""
+    mount_popup_header(window)
+    if sys.platform!='win32':window.overrideredirect(True)
     accessibility=getattr(parent._root(),'accessibility',None)
     if accessibility:accessibility.apply()
     window.update_idletasks()
-    if not hasattr(window,'_popup_size'):
+    if hasattr(window,'_popup_size'):
+        width,height=window._popup_size
+        width,height=popup_dimensions(parent,width,height+window._popup_header.winfo_reqheight())
+    else:
         width,height=popup_dimensions(parent,max(400,window.winfo_reqwidth()),max(300,window.winfo_reqheight()))
-        center_popup(window,parent,width,height)
+    center_popup(window,parent,width,height)
     # Canvas window items receive their final geometry only when drawn, not
     # while withdrawn. Complete that native draw invisibly before revealing
     # the window; retain native parents, scrolling and widget APIs.
@@ -130,6 +257,7 @@ def present_popup(window,parent):
         # A transient of a withdrawn/minimized parent cannot become visible.
         # Keep programmatic/background dialogs usable without waiting forever.
         if parent.winfo_toplevel().winfo_viewable():window.wait_visibility()
+        if sys.platform=='win32' and popup_exists(window):hide_native_popup_caption(window)
         window.update()
     except tk.TclError:
         if popup_exists(window):raise
@@ -166,6 +294,7 @@ def format_table_value(key: str, value) -> str:
     if value is None:
         return ''
     raw = str(value)
+    if key=='dateOfBirth':return raw
     if key=='date' and raw.endswith(' (Time Not Recorded)'):
         return str(display_datetime(raw[:10])).split(' ',1)[0]+' (Time Not Recorded)'
     if key in ('isActive','affordable'):return 'Yes' if value in (True,1,'1') else 'No'
@@ -296,6 +425,7 @@ class InputDialog(tk.Toplevel):
             self.batch_label=tk.Label(inside,text='No employees added yet.',bg=SURFACE,fg=MUTED,wraplength=450)
             self.batch_label.pack(fill='x',pady=10)
         action_button(footer,confirm,self._submit).grid(row=0,column=2 if batch else 1,sticky='ew',padx=(5,0))
+        bind_view_wheel(canvas, holder)
         self.bind('<Escape>',lambda _e:self.destroy())
         self.bind('<Return>',lambda _e:self._submit())
         if hasattr(parent,'accessibility'):parent.accessibility.apply()
@@ -406,13 +536,13 @@ class OrderComposer(tk.Toplevel):
             row=tk.Frame(content,bg=SURFACE,padx=19,pady=13)
             row.pack(fill='x')
             self.recipe_rows[item['recipeID']]=row
-            row.columnconfigure(0,weight=1,uniform='menu')
-            row.columnconfigure(1,weight=3,uniform='menu')
-            row.columnconfigure(2,weight=1,uniform='menu')
-            tk.Label(row,text=money(item['price']),bg=SURFACE,fg=MUTED,
-                     font=(FONT,10)).grid(row=0,column=0,sticky='ew')
+            row.columnconfigure(1,weight=1)
+            tk.Label(row,image=parent.catalog_photo(item['name'],fallback='recipe'),bg=SURFACE).grid(
+                row=0,column=0,rowspan=2,padx=(0,12))
             tk.Label(row,text=item['name'],bg=SURFACE,fg=INK,
-                     font=(FONT,12,'bold'),wraplength=300).grid(row=0,column=1,sticky='ew')
+                     font=(FONT,12,'bold'),wraplength=240).grid(row=0,column=1,sticky='sew')
+            tk.Label(row,text=money(item['price']),bg=SURFACE,fg=MUTED,
+                     font=(FONT,10)).grid(row=1,column=1,sticky='new')
             var=tk.StringVar(value='0')
             self.quantities[item['recipeID']]=var
             var.trace_add('write',lambda *_:self.update_total())
@@ -420,12 +550,13 @@ class OrderComposer(tk.Toplevel):
                            font=(FONT,12),relief='flat',bd=0,bg=ENTRY,fg=INK,
                            buttonbackground=SECONDARY,insertbackground=INK,
                            highlightthickness=2,highlightbackground=BORDER,highlightcolor=ACCENT)
-            spin.grid(row=0,column=2,padx=8)
+            spin.grid(row=0,column=2,rowspan=2,padx=(8,0))
             spin.bind('<FocusIn>',lambda e:e.widget.icursor('end'),add='+')
+        bind_view_wheel(canvas, canvas, sb)
         self.recipe_search.trace_add('write',lambda *_:self.filter_recipes())
         self.recipe_sort.trace_add('write',lambda *_:self.filter_recipes())
         bar=tk.Frame(box,bg=LIGHT)
-        bar.pack(fill='x',pady=(10,0),before=outer)  # Always leave action buttons visible
+        bar.pack(side='bottom',fill='x',pady=(10,0),before=outer)  # Reserve space below the recipe list
         self.total=tk.Label(bar,text='Total   $0.00',fg=INK,bg=LIGHT,
                             font=(FONT,16,'bold'),anchor='e')
         self.total.pack(fill='x',pady=(0,8))
@@ -492,13 +623,40 @@ class OrderComposer(tk.Toplevel):
         self.destroy()
 
 
+@dataclass
+class DesktopPage:
+    body: tk.Frame
+    revision: int | None
+    controls: dict = field(default_factory=dict)
+    scroll: float = 0.0
+    prepared: bool = False
+
+
+class PagePreparationDeferred(Exception):
+    """A large table will be built when its page is opened."""
+
+
 class OnigiriDesktop(tk.Tk):
+    _page_controls = (
+        'data_tree', 'table_controls', 'search_entry', 'empty_label', 'feedback_badge',
+        'trend_buttons', 'trend_start', 'trend_end', 'trend_ingredient_choice',
+        'trend_ingredient_controls', 'trend_generate_button', 'trend_results', 'trend_figure',
+    )
+
     def __init__(self, db_path=None):
         if sys.platform=='win32':
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('TheOnigiriShop.Desktop')
         super().__init__()
         self._rounding=RoundedControls(self)
+        self._page_cache: dict[str, DesktopPage] = {}
+        self._active_view: DesktopPage | None = None
+        self._page_reader = None
+        self._page_file = None
+        self._warm_after = None
+        self._warm_pages = []
+        self._warming_page = False
+        self._warm_pointer = None
         self._success_message=''
         self._success_details=None
         self._success_detail_label='View Details'
@@ -518,11 +676,14 @@ class OnigiriDesktop(tk.Tk):
         self.theme_name = DEFAULT_THEME
         set_palette(self.theme_name)
         self.user = None
+        self._login_accessibility={}
         self.accessibility=Accessibility(self)
         self.reduced_motion=False
         self.bind('<Control-comma>',lambda e:self.navigate('Settings') if self.user else self.accessibility_dialog())
         self.bind('<Control-1>',lambda e:self.navigate('Dashboard') if self.user else None)
         self.bind('<Control-f>',self.focus_search)
+        for sequence in ('<ButtonPress>','<KeyPress>','<MouseWheel>'):
+            self.bind(sequence,self._pause_page_preparation,add='+')
         self.bind('<Control-plus>',lambda e:self.zoom_text(1))
         self.bind('<Control-equal>',lambda e:self.zoom_text(1))
         self.bind('<Control-minus>',lambda e:self.zoom_text(-1))
@@ -595,6 +756,8 @@ class OnigiriDesktop(tk.Tk):
         set_palette(self.theme_name)
         uid=self.user['userID'] if self.user else None
         self.accessibility.options=self.preferences.accessibility(uid)
+        if uid and self._login_accessibility:
+            self.accessibility.options.update(self._login_accessibility)
         self.reduced_motion=self.accessibility.options['reduced_motion']
         globals().update(accessible_palette(THEMES[self.theme_name],self.accessibility.options['contrast']))
         self.configure(bg=LIGHT)
@@ -653,6 +816,7 @@ class OnigiriDesktop(tk.Tk):
 
     def save_accessibility(self,options):
         uid=self.user['userID'] if self.user else None
+        self._login_accessibility={}
         self.preferences.save(uid,accessibility=options)
         self._use_theme(self.theme_name)
         if self.user:self.show_page(self.current_page)
@@ -694,6 +858,7 @@ class OnigiriDesktop(tk.Tk):
             'Ctrl+Shift+S: Stop Speech | F11: Full Screen | Esc: Windowed\n'
             'Passwords are excluded from speech. Click the eye to show or hide a password.',
             bg=SURFACE,fg=MUTED,justify='left',wraplength=width-40).pack(fill='x',padx=20,pady=8)
+        bind_view_wheel(canvas, holder)
         def save():
             values={key:var.get() for key,var in vars.items()};values['text_size']=int(values['text_size'].rstrip('%'))
             win.destroy();self.save_accessibility(values)
@@ -716,23 +881,55 @@ class OnigiriDesktop(tk.Tk):
         win=tk.Toplevel(self);win.withdraw();win.title('Reorder Quick Actions');win.configure(bg=SURFACE);win.transient(self)
         entries=self.quick_actions()
         tk.Label(win,text='Select An Action, Then Move It Up Or Down',bg=SURFACE,fg=INK).pack(fill='x',pady=12)
-        listing=tk.Listbox(win,exportselection=False,bg=ENTRY,fg=INK,selectbackground=SELECTED,selectforeground=INK,font=(FONT,12),height=10,
-                           bd=0,highlightthickness=2,highlightbackground=BORDER,highlightcolor=ACCENT)
-        listing.pack(fill='both',expand=True,padx=15)
+        area=tk.Frame(win,bg=SURFACE)
+        area.pack(fill='both',expand=True,padx=15)
+        # The end rows meet the rounded outer border.
+        style=ttk.Style(win)
+        style.configure('Quick.POS.Treeview',padding=1)
+        listing=ttk.Treeview(area,show='tree',selectmode='browse',style='Quick.POS.Treeview',
+                             height=max(1,len(entries)))
+        listing._selection_meets_border=True
+        listing.column('#0',width=365,minwidth=120)
+        listing.pack(side='left',fill='both',expand=True)
+        scroll=AutoScrollbar(area,orient='vertical',command=listing.yview)
+        scroll.pack(side='right',fill='y')
+        listing.tag_configure('hover',background=darken_color(SURFACE))
+        table_hover(listing)
+        listing.configure(yscrollcommand=rounded_scroll(listing,scroll))
+        bind_view_wheel(listing, scroll)
+        bold=tkfont.Font(root=win,family=FONT,size=round(10*self.accessibility.options['text_size']/100),
+                         weight='bold')
+        listing.tag_configure('quick_selected',font=bold)
+        def emphasize(_event=None):
+            selected=listing.selection()
+            for row in listing.get_children():
+                tags=tuple(tag for tag in listing.item(row,'tags') if tag!='quick_selected')
+                desired=tags+('quick_selected',) if row in selected else tags
+                if desired!=listing.item(row,'tags'):listing.item(row,tags=desired)
+        listing.bind('<<TreeviewSelect>>',emphasize,add='+')
         def redraw(index=0):
-            listing.delete(0,'end')
-            for label,_ in entries:listing.insert('end',title_label(label))
-            listing.selection_set(index);listing.activate(index);listing.see(index)
+            listing.delete(*listing.get_children())
+            for label,_ in entries:listing.insert('','end',text=title_label(label))
+            rows=listing.get_children()
+            if rows:
+                row=rows[index]
+                listing.selection_set(row);listing.focus(row);listing.see(row)
+                emphasize()
         def move(offset):
-            selection=listing.curselection()
+            selection=listing.selection()
             if not selection:return
-            i=selection[0];j=max(0,min(len(entries)-1,i+offset))
+            i=listing.index(selection[0]);j=max(0,min(len(entries)-1,i+offset))
             entries[i],entries[j]=entries[j],entries[i];redraw(j)
         def save():
             self.preferences.save(self.user['userID'],quick_actions=[page for _,page in entries]);win.destroy()
             self.show_success('Quick action order saved.')
-        for label,command in [('Move Up',lambda:move(-1)),('Move Down',lambda:move(1)),('Save',save),('Cancel',win.destroy)]:
-            action_button(win,label,command,primary=(label=='Save'),small=True).pack(fill='x',padx=15,pady=4)
+        footer=tk.Frame(win,bg=SURFACE)
+        footer.pack(fill='x',padx=15,pady=(10,10))
+        for index,(label,command) in enumerate([
+            ('Move Up',lambda:move(-1)),('Move Down',lambda:move(1)),('Save',save),('Cancel',win.destroy)
+        ]):
+            action_button(footer,label,command,primary=(label=='Save'),small=True).pack(
+                fill='x',pady=(10 if index else 0,0))
         listing.bind('<Alt-Up>',lambda e:move(-1));listing.bind('<Alt-Down>',lambda e:move(1))
         redraw();present_popup(win,self)
         if popup_exists(win):win.grab_set();listing.focus_set()
@@ -742,7 +939,7 @@ class OnigiriDesktop(tk.Tk):
         if style.theme_use()!='clam':style.theme_use('clam')
         style.configure('POS.Treeview', font=(FONT, 10), rowheight=34, background=SURFACE,
                         fieldbackground=SURFACE, foreground=INK, borderwidth=0,
-                        bordercolor=SURFACE,lightcolor=SURFACE,darkcolor=SURFACE,padding=1)
+                        bordercolor=SURFACE,lightcolor=SURFACE,darkcolor=SURFACE,padding=(1,1,1,6))
         if 'Shop.Treeview.field' not in style.element_names():
             style.element_create('Shop.Treeview.field','from','default','background')
         style.layout('POS.Treeview',[('Shop.Treeview.field',{'sticky':'nswe','children':[
@@ -761,15 +958,21 @@ class OnigiriDesktop(tk.Tk):
         modern_controls(self,{key:globals()[key] for key in THEMES[self.theme_name]})
 
     def clear(self):
+        self._cancel_page_preparation()
+        self._warm_pages.clear()
         self._cancel_page_request()
         self._cancel_nav_animation()
         self._shell_signature=None
+        self._close_page_reader()
+        self._page_cache.clear()
+        self._active_view=None
+        self._restore_page_controls({})
         if getattr(self,'_clock_after_id',None):
             self.after_cancel(self._clock_after_id)
             self._clock_after_id=None
         for child in self.winfo_children():
             child.destroy()
-        self.data_tree=None
+        self.__dict__.pop('body', None)
 
     def ask(self, title, fields, help_text='', confirm='Save', **options):
         dlg = InputDialog(self, title, fields, help_text, confirm, **options)
@@ -801,18 +1004,24 @@ class OnigiriDesktop(tk.Tk):
             spacer=tk.Frame(parent,bg=LIGHT,height=100)
             def position(_event=None):
                 scale=self.accessibility.options['text_size']/100
-                compact=parent.winfo_width()<round(1050*scale)
+                header=self.clock_label.master
+                width=header.winfo_width()
+                if width<=1:width=max(1,parent.winfo_width()-2*PAGE_INSET)
+                cols=action_columns(width)
+                first_column=max(1,(width-(cols-1)*ACTION_GAP)//cols)
+                compact=width<round(1010*scale)
                 spacer.configure(height=round(100*scale))
                 if compact and not spacer.winfo_manager():
                     following=next((w for w in parent.winfo_children() if w not in (host,spacer,self.clock_label.master) and w.winfo_manager()=='pack'),None)
                     spacer.pack(fill='x',**({'before':following} if following else {}))
                 elif not compact:spacer.pack_forget()
                 y=self.clock_label.winfo_rooty()+self.clock_label.winfo_height()-parent.winfo_rooty()+6
-                host.place(x=18,y=y,width=max(1,min(round(420*scale),parent.winfo_width()-36)),height=round(100*scale))
+                host.place(x=PAGE_INSET,y=y,width=first_column,height=round(100*scale))
                 host.lift()
             host._position_notice=position
             parent.bind('<Configure>',position,add='+')
             self.clock_label.bind('<Configure>',position,add='+')
+            self.clock_label.master.bind('<Configure>',position,add='+')
             position()
         else:host.pack(fill='x')
         if local:parent._notice_host=host
@@ -869,7 +1078,7 @@ class OnigiriDesktop(tk.Tk):
             scale=self.accessibility.options['text_size']/100
             available=max(1,host.winfo_width())
             header=getattr(host,'_notice_mode',None)=='header'
-            width=min(round(420*scale),available) if header else max(1,available-40)
+            width=available if header else max(1,available-40)
             compact=width<round(380*scale)
             if layout_state['compact']!=compact:
                 label.pack_forget();actions.pack_forget()
@@ -957,6 +1166,7 @@ class OnigiriDesktop(tk.Tk):
         """Centered start screen; hide decorative panel when the window narrows."""
         self.clear_success()
         self.user = None
+        self._login_accessibility={}
         # The welcome/login screen has no appearance controls and always uses Classic.
         # Each user-specific theme is applied after successful login.
         self._use_theme(DEFAULT_THEME)
@@ -1004,6 +1214,7 @@ class OnigiriDesktop(tk.Tk):
             def login():
                 try:
                     self.user=self.svc.login(user_var.get(),pass_var.get())
+                    self._login_accessibility=self.preferences.get().get('accessibility',{}) and self.preferences.accessibility()
                     self._use_theme(self.appearance.get(self.user['userID']))
                     self.show_page('Dashboard')
                 except InventoryError as exc:
@@ -1060,21 +1271,34 @@ class OnigiriDesktop(tk.Tk):
 
     def navigate(self,page):
         """Respond to navigation immediately, before running page queries."""
+        self._pause_page_preparation()
         self._cancel_page_request()
         if not self.user or not getattr(self,'_shell_signature',None):
             return self.show_page(page)
         if page not in self.allowed_pages():return
-        for name,button in self.footer_buttons.items():
-            color=ACCENT if name==page else SIDE_BUTTON
-            button_colors(button,color)
-        self._animate_navigation(page)
+        view=self._page_cache.get(page)
+        ready=view is not None and view.revision is not None and view.revision==self._page_revision()
+        self._select_footer(page)
+
         def load():
             self._page_after=None
-            self.show_page(page)
-        self._page_after=self.after(0 if self.reduced_motion else 125,load)
+            self.show_page(page,animate=False)
 
-    def show_page(self, page):
+        def queue_load():
+            self._page_after=self.after_idle(load)
+
+        if ready:
+            self._animate_navigation(page)
+            queue_load()
+        else:
+            def after_slide():
+                # Give the highlight a paint cycle before a cold page query.
+                self._page_after=self.after_idle(queue_load)
+            self._animate_navigation(page,on_finished=after_slide)
+
+    def show_page(self, page, *, animate=True):
         self._cancel_page_request()
+        if animate:self._cancel_nav_animation()
         if not self.user:
             self.show_auth()
             return
@@ -1084,18 +1308,11 @@ class OnigiriDesktop(tk.Tk):
         if page not in allowed:
             page = 'Dashboard'
         self.current_page = page
-        signature=(self.user['userID'],self.user['role'],self.theme_name)
+        signature=(self.user['userID'],self.user['role'],self.theme_name,
+                   self.accessibility.options['contrast'])
         if getattr(self,'_shell_signature',None)==signature:
-            for child in self.body.winfo_children():child.destroy()
-            self.trend_results=None
-            self.header_title.config(text=title_label(page))
-            for name,button in self.nav_buttons.items():
-                button_colors(button,DARK)
-            for name,button in self.footer_buttons.items():
-                button_colors(button,ACCENT if name==page else SIDE_BUTTON)
-            self.page_canvas.yview_moveto(0)
-            self._render_current_page()
-            self._animate_navigation(page)
+            if animate:self._animate_navigation(page)
+            self._display_page(page)
             return
         self.unbind('<Return>')
         self.clear()
@@ -1111,64 +1328,25 @@ class OnigiriDesktop(tk.Tk):
         # Keep all of them reachable at 768p / 1080p using a scrollable sidebar.
         nav_shell = tk.Frame(sidebar, bg=DARK)
         nav_shell.pack(fill='both', expand=True)
-        nav_canvas = tk.Canvas(nav_shell, bg=DARK, highlightthickness=0, bd=0)
-        self.nav_canvas=nav_canvas
-        nav_scroll = AutoScrollbar(nav_shell, orient='vertical', command=nav_canvas.yview)
-        nav_items = tk.Frame(nav_canvas, bg=DARK)
-        item_window = nav_canvas.create_window((0, 0), window=nav_items, anchor='nw')
-        nav_items.bind('<Configure>', lambda e: nav_canvas.configure(scrollregion=nav_canvas.bbox('all')))
-        nav_canvas.bind('<Configure>', lambda e: nav_canvas.itemconfigure(item_window, width=e.width, height=nav_items.winfo_reqheight()))
-        nav_canvas.configure(yscrollcommand=nav_scroll.set)
-        nav_scroll.pack(side='right', fill='y')
-        nav_canvas.pack(side='left', fill='both', expand=True)
-        def scroll_nav(event):
-            direction = -1 if (event.delta > 0 or getattr(event, 'num', 0) == 4) else 1
-            return scroll_if_needed(nav_canvas, direction)
-        for widget in (nav_canvas, nav_items):
-            widget.bind('<MouseWheel>', scroll_nav)
-            widget.bind('<Button-4>', scroll_nav)
-            widget.bind('<Button-5>', scroll_nav)
-        self.nav_buttons = {}
-        for name in allowed:
-            if name in ('Settings', 'My profile'):
-                continue  # Settings is pinned below the scrollable module list.
-            active = name == page
-            button = tk.Button(nav_items, text=title_label(name), anchor='w', bd=0, cursor='hand2',
-                               bg=DARK, highlightthickness=0,
-                               fg=SIDE_TEXT,
-                               activebackground=SIDE_HOVER, activeforeground='white',
-                               padx=17, pady=7, font=(FONT, 10),
-                               command=lambda p=name:self.navigate(p))
-            button.pack(fill='x')
-            hover_button(button)
-            self.nav_buttons[name] = button
-            button.bind('<MouseWheel>', scroll_nav)
-            button.bind('<Button-4>', scroll_nav)
-            button.bind('<Button-5>', scroll_nav)
-        self.nav_indicator=RoundedFrame(nav_items,bg=ACCENT,radius=6)
-        # The moving canvas clips stationary bold copies of the menu labels.
-        # Only the highlight moves: text keeps its position in the sidebar.
-        self.nav_highlight=tk.Canvas(self.nav_indicator,bg=ACCENT,bd=0,
-            highlightthickness=0,takefocus=False,cursor='hand2')
-        self.nav_highlight.pack(fill='both',expand=True)
-        self.nav_indicator._round_hit_target=self.nav_highlight
-        self.nav_text_ids={name:self.nav_highlight.create_text(17,0,text=title_label(name),
-            anchor='w',fill='white',font=(FONT,10,'bold')) for name in self.nav_buttons}
-        self.nav_highlight.bind('<Button-1>',self._click_nav_highlight)
-        tk.Frame(self.nav_indicator,bg=SIDE_ACCENT,width=4).place(x=0,y=0,relheight=1)
-        for widget in (self.nav_indicator,self.nav_highlight):
-            widget.bind('<MouseWheel>',scroll_nav)
-        self.update_idletasks()
-        selected=self.nav_buttons.get(page)
-        if selected:
-            self._position_nav_highlight(selected.winfo_y(),selected.winfo_height())
+        pages=[name for name in allowed if name not in ('Settings','My profile')]
+        self.nav_canvas=SidebarNavigation(nav_shell,pages,self.navigate,
+            palette=self._dropdown_palette,text_size=self.accessibility.options['text_size'],
+            announce=lambda widget:self.accessibility.read_focus(widget) if
+                self.accessibility.options['narration'] else None)
+        nav_scroll=AutoScrollbar(nav_shell,orient='vertical',command=self.nav_canvas.yview)
+        self.nav_canvas.configure(yscrollcommand=nav_scroll.set)
+        nav_scroll.pack(side='right',fill='y')
+        self.nav_canvas.pack(side='left',fill='both',expand=True)
+        self.nav_canvas.set_target(page)
+        if page in self.nav_canvas.labels:
+            self.nav_canvas.highlight(self.nav_canvas.row_top(page))
         tk.Label(sidebar, text=f"{self.user['name'].upper()}\n{self.user['role']} | {self.user['username']}",
                  justify='center', bg=DARK, fg=SIDE_MUTED, font=(FONT,10), pady=12).pack(fill='x')
         self.footer_buttons={}
         profile=tk.Button(sidebar,text='My Profile',command=lambda:self.navigate('My profile'),
             bg=ACCENT if page=='My profile' else SIDE_BUTTON,fg='white',bd=0,highlightthickness=0,
             font=(FONT,11,'bold'),pady=12)
-        profile.pack(fill='x',padx=12,pady=(0,10));hover_button(profile)
+        profile.pack(fill='x',padx=12,pady=(0,10));hover_button(profile,sidebar=sidebar)
         self.footer_buttons['My profile']=profile
         icon_row=tk.Frame(sidebar,bg=DARK)
         icon_row.pack(fill='x',padx=12,pady=(0,10))
@@ -1184,7 +1362,7 @@ class OnigiriDesktop(tk.Tk):
             button.accessible_name=name
             button.bind('<Return>',lambda event,b=button:(b.invoke(),'break')[1])
             button.grid(row=0,column=column,sticky='ew',padx=(0,5) if column==0 else (5,0))
-            hover_button(button);self.footer_buttons[name]=button
+            hover_button(button,sidebar=sidebar);self.footer_buttons[name]=button
         def size_footer(event):
             for name in ('Accessibility','Settings'):
                 button=self.footer_buttons[name]
@@ -1192,12 +1370,12 @@ class OnigiriDesktop(tk.Tk):
         profile.bind('<Configure>',size_footer,add='+')
         container = tk.Frame(base, bg=LIGHT)
         container.pack(side='left', fill='both', expand=True)
-        top = tk.Frame(container, bg=LIGHT, padx=18, pady=11)
-        top.pack(fill='x')
+        top = tk.Frame(container, bg=LIGHT, pady=11)
+        top.pack(fill='x',padx=PAGE_INSET)
         top.columnconfigure(0,weight=1,uniform='header')
         top.columnconfigure(1,weight=3,uniform='header')
         top.columnconfigure(2,weight=1,uniform='header')
-        self.clock_label=tk.Label(top,bg=LIGHT,fg=MUTED,font=(FONT,10,'bold'),anchor='w')
+        self.clock_label=tk.Label(top,bg=LIGHT,fg=MUTED,font=(FONT,10,'bold'),anchor='w',padx=0,bd=0)
         self.clock_label.grid(row=0,column=0,sticky='ew')
         self._tick_clock()
         self.header_title=tk.Label(top,text=title_label(page),fg=INK,bg=LIGHT,font=(FONT,22,'bold'),anchor='center')
@@ -1213,10 +1391,16 @@ class OnigiriDesktop(tk.Tk):
         page_shell.pack(fill='both',expand=True)
         self.page_canvas=tk.Canvas(page_shell,bg=LIGHT,highlightthickness=0)
         page_scroll=AutoScrollbar(page_shell,orient='vertical',command=self.page_canvas.yview)
-        self.body=tk.Frame(self.page_canvas,bg=LIGHT,padx=20,pady=12)
-        window=self.page_canvas.create_window((0,0),window=self.body,anchor='nw')
-        self.body.bind('<Configure>',lambda _e:self.page_canvas.configure(scrollregion=self.page_canvas.bbox('all')))
-        self.page_canvas.bind('<Configure>',lambda e:self.page_canvas.itemconfigure(window,width=e.width))
+        self._page_window=self.page_canvas.create_window((0,0),anchor='nw')
+        header_gutter=0
+        def resize_page(event):
+            nonlocal header_gutter
+            self.page_canvas.itemconfigure(self._page_window,width=event.width)
+            gutter=max(0,page_shell.winfo_width()-event.width)
+            if gutter!=header_gutter:
+                header_gutter=gutter
+                top.pack_configure(padx=(PAGE_INSET,PAGE_INSET+gutter))
+        self.page_canvas.bind('<Configure>',resize_page)
         self.page_canvas.configure(yscrollcommand=page_scroll.set)
         page_scroll.pack(side='right',fill='y')
         self.page_canvas.pack(side='left',fill='both',expand=True)
@@ -1224,59 +1408,197 @@ class OnigiriDesktop(tk.Tk):
         self.page_canvas.bind('<Button-4>',lambda _e:scroll_if_needed(self.page_canvas,-2))
         self.page_canvas.bind('<Button-5>',lambda _e:scroll_if_needed(self.page_canvas,2))
         self._shell_signature=signature
-        self._render_current_page()
-        self._reveal_navigation(page)
+        self._display_page(page)
+
+        def reveal():
+            self._page_after=None
+            self._reveal_navigation(page)
+        self._page_after=self.after_idle(reveal)
+        self._warm_pages=[name for name in allowed if name!=page]
+        self._pause_page_preparation()
+
+    def _cancel_page_preparation(self):
+        if self._warm_after is not None:
+            self.after_cancel(self._warm_after)
+            self._warm_after=None
+
+    def _pause_page_preparation(self,_event=None):
+        if self._warm_pages:
+            self._cancel_page_preparation()
+            self._warm_pointer=self.winfo_pointerxy()
+            self._warm_after=self.after(850,self._prepare_next_page)
+
+    def _prepare_next_page(self):
+        self._warm_after=None
+        if not self.user or not self._warm_pages:
+            return
+        point=self.winfo_pointerxy()
+        if (self.state()!='normal' and self.state()!='zoomed') or (
+            point!=self._warm_pointer or self.grab_current() or
+            self._page_after is not None or self._nav_after is not None or
+            any(isinstance(child,tk.Toplevel) and child.winfo_viewable()
+                for child in self.winfo_children())
+        ):
+            self._pause_page_preparation()
+            return
+        revision=self._page_revision()
+        if revision is None or self._active_view is None or self._active_view.revision!=revision:
+            self._pause_page_preparation()
+            return
+
+        page=self._warm_pages.pop(0)
+        if page in self.allowed_pages() and page not in self._page_cache:
+            previous_page,previous_body=self.current_page,self.body
+            controls={name:getattr(self,name,None) for name in self._page_controls}
+            self._warming_page=True
+            try:
+                self.current_page=page
+                view=self._build_page(revision)
+                if view.revision is not None:
+                    view.prepared=True
+                    self._page_cache[page]=view
+                else:
+                    view.body.destroy()
+            except PagePreparationDeferred:
+                self.body.destroy()
+            finally:
+                self._warming_page=False
+                self.current_page,self.body=previous_page,previous_body
+                self._restore_page_controls(controls)
+        if self._warm_pages:
+            self._warm_pointer=point
+            self._warm_after=self.after(140,self._prepare_next_page)
+
+    def _page_revision(self):
+        # All business writes use separate connections. data_version detects
+        # their commits and edits made by the CLI or another desktop session.
+        try:
+            stat=self.db_path.stat()
+            identity=stat.st_dev,stat.st_ino
+            if self._page_file!=identity:
+                self._close_page_reader()
+                uri=self.db_path.resolve().as_uri()+'?mode=ro'
+                self._page_reader=sqlite3.connect(uri,uri=True)
+                self._page_file=identity
+            return self._page_reader.execute('PRAGMA data_version').fetchone()[0]
+        except (sqlite3.Error, OSError):
+            self._close_page_reader()
+            return None
+
+    def _close_page_reader(self):
+        if self._page_reader is not None:
+            self._page_reader.close()
+            self._page_reader=None
+            self._page_file=None
+            for view in self._page_cache.values():
+                view.revision=None
+
+    def _restore_page_controls(self, controls):
+        for name in self._page_controls:
+            setattr(self,name,controls.get(name))
+
+    def _build_page(self,revision):
+        body=tk.Frame(self.page_canvas,bg=LIGHT,padx=PAGE_INSET,pady=12)
+        view=DesktopPage(body,revision)
+        self.body=body
+        self._restore_page_controls({})
+        if not self._render_current_page():
+            view.revision=None
+        view.controls={name:getattr(self,name,None) for name in self._page_controls}
+
+        def resize(event):
+            if self._active_view is view:
+                self.page_canvas.config(scrollregion=(0,0,event.width,event.height))
+        body.bind('<Configure>',resize)
+        return view
+
+    def _initialize_page_data(self,page):
+        if page=='Loyalty':
+            self.loyalty.ensure_sample_rewards()
+        elif page=='Accounting':
+            self.accounting.sync_completed_orders()
+
+    def _display_page(self,page):
+        revision=self._page_revision()
+        previous=self._active_view
+        if previous is not None:
+            previous.controls={name:getattr(self,name,None) for name in self._page_controls}
+            previous.scroll=self.page_canvas.yview()[0]
+        view=self._page_cache.get(page)
+        stale=None
+        if view is None or revision is None or view.revision!=revision:
+            stale=view
+            view=self._build_page(revision)
+            self._page_cache[page]=view
+        elif view.prepared:
+            view.prepared=False
+            if page in ('Loyalty','Accounting'):
+                try:
+                    self._initialize_page_data(page)
+                except (ValueError,sqlite3.Error,OSError):
+                    revision=None  # Let the regular render display the error.
+                else:
+                    revision=self._page_revision()
+                if revision is None or revision!=view.revision:
+                    stale=view
+                    view=self._build_page(revision)
+                    self._page_cache[page]=view
+        self.body=view.body
+        self._restore_page_controls(view.controls)
+        self._active_view=view
+        if view is not previous:
+            width=self.page_canvas.winfo_width()
+            self.page_canvas.itemconfigure(self._page_window,window=self.body,width=width)
+            self.page_canvas.configure(scrollregion=(0,0,width,self.body.winfo_reqheight()))
+            self.page_canvas.yview_moveto(view.scroll)
+        if stale is not None:
+            stale.body.destroy()
+        title=title_label(page)
+        if self.header_title.cget('text')!=title:
+            self.header_title.config(text=title)
+        self._select_footer(page)
+
+    def _select_footer(self,page):
+        for name,button in self.footer_buttons.items():
+            color=ACCENT if name==page else SIDE_BUTTON
+            if getattr(button,'_normal_bg',None)!=color:
+                button_colors(button,color)
 
     def _cancel_nav_animation(self):
         pending=getattr(self,'_nav_after',None)
         if pending:self.after_cancel(pending)
         self._nav_after=None
 
-    def _animate_navigation(self,page):
+    def _animate_navigation(self,page,*,on_finished=None):
         self._cancel_nav_animation()
-        indicator=getattr(self,'nav_indicator',None)
-        target=self.nav_buttons.get(page)
-        if not indicator or not indicator.winfo_exists():return
-        if not target:
-            indicator.place_forget();return
-        self.update_idletasks()
+        canvas=self.nav_canvas
+        canvas.set_text_size(self.accessibility.options['text_size'])
+        canvas.set_target(page)
+        if page not in canvas.labels:
+            canvas.highlight(None)
+            if on_finished:on_finished()
+            return
         self._reveal_navigation(page)
-        start=indicator.winfo_y() if indicator.winfo_ismapped() else target.winfo_y()
-        end=target.winfo_y()
+        end=canvas.row_top(page)
+        start=end if canvas.highlight_top is None else canvas.highlight_top
+        visible_top=canvas.canvasy(0)
+        start=max(visible_top-canvas.row_height,min(start,visible_top+canvas.winfo_height()))
         started=perf_counter()
+
         def step():
             self._nav_after=None
-            progress=1 if getattr(self,'reduced_motion',False) else min(1,(perf_counter()-started)/.11)
+            progress=1 if self.reduced_motion or start==end else min(1,(perf_counter()-started)/.16)
             fraction=progress*progress*(3-2*progress)
-            self._position_nav_highlight(round(start+(end-start)*fraction),target.winfo_height())
-            if progress<1:self._nav_after=self.after(8,step)
+            canvas.highlight(round(start+(end-start)*fraction))
+            if progress<1:
+                self._nav_after=self.after(12,step)
+            elif on_finished:
+                on_finished()
+
         step()
 
     def _reveal_navigation(self,page):
-        target=self.nav_buttons.get(page)
-        if not target:return
-        self.update_idletasks()
-        canvas=self.nav_canvas
-        total=max(1,target.master.winfo_reqheight())
-        top=canvas.canvasy(0); bottom=top+canvas.winfo_height()
-        y=target.winfo_y(); end=y+target.winfo_height()
-        if y<top:canvas.yview_moveto(y/total)
-        elif end>bottom:canvas.yview_moveto(max(0,end-canvas.winfo_height())/total)
-
-    def _position_nav_highlight(self,top,height):
-        self.nav_indicator.place(x=0,y=top,relwidth=1,height=height)
-        for name,button in self.nav_buttons.items():
-            self.nav_highlight.coords(self.nav_text_ids[name],17,
-                button.winfo_y()+button.winfo_height()/2-top)
-        self.nav_indicator.lift()
-
-    def _click_nav_highlight(self,event):
-        y=self.nav_indicator.winfo_y()+event.y
-        for name,button in self.nav_buttons.items():
-            if button.winfo_y()<=y<button.winfo_y()+button.winfo_height():
-                self.navigate(name)
-                break
-        return 'break'
+        self.nav_canvas.reveal(page)
 
     def _render_current_page(self):
         pages = {'Dashboard':self.page_dashboard, 'Inventory':self.page_inventory,
@@ -1289,6 +1611,8 @@ class OnigiriDesktop(tk.Tk):
                  'Accounting':self.page_accounting, 'Payroll':self.page_payroll,
                  'Feedback':self.page_feedback, 'Trends':self.page_trends}
         try:
+            if not self._warming_page:
+                self._initialize_page_data(self.current_page)
             pages[self.current_page]()
             def normalize(parent):
                 for child in parent.winfo_children():
@@ -1297,10 +1621,12 @@ class OnigiriDesktop(tk.Tk):
                         hover_button(child)
                     normalize(child)
             normalize(self.body)
+            return True
 
         except (ValueError, sqlite3.Error, OSError) as exc:
             tk.Label(self.body, text=f'Unable to load page: {exc}', fg=RED,
                      bg=LIGHT, font=(FONT, 11)).pack(anchor='w')
+            return False
 
     def _scroll_page(self, event):
         return scroll_if_needed(self.page_canvas,-1 if event.delta>0 else 1)
@@ -1324,7 +1650,9 @@ class OnigiriDesktop(tk.Tk):
             self._clock_after_id=self.after(1000,self._tick_clock)
 
     def destroy(self):
+        self._cancel_page_preparation()
         self._cancel_page_request()
+        self._close_page_reader()
         self._cancel_notice_timer()
         if hasattr(self,'accessibility'):self.accessibility.close()
         self._cancel_nav_animation()
@@ -1362,15 +1690,31 @@ class OnigiriDesktop(tk.Tk):
         state={'cols':None}
         def reflow(event=None):
             width=event.width if event is not None else panel.winfo_width()
-            cols=1 if width<470 else 2 if width<800 else 3
+            cols=action_columns(width)
             if state['cols']==cols:return
             state['cols']=cols
             for b in widgets:b.grid_forget()
-            for j in range(3):panel.columnconfigure(j,weight=1 if j<cols else 0,uniform='actions' if j<cols else '')
+            for j in range(5):
+                track=j//2
+                button_column=j%2==0 and track<cols
+                panel.columnconfigure(j,weight=int(button_column),
+                    uniform='actions' if button_column else '',
+                    minsize=ACTION_GAP if j%2 and track<cols-1 else 0)
             for i,b in enumerate(widgets):
-                b.grid(row=i//cols,column=i%cols,sticky='ew',padx=4,pady=4)
+                b.grid(row=i//cols,column=2*(i%cols),sticky='ew',pady=4)
         panel.bind('<Configure>',reflow)
         return widgets
+
+    def catalog_photo(self, name, *, fallback):
+        if not hasattr(self, '_catalog_paths'):
+            self._catalog_paths = {path.stem: path for path in resource('catalog').glob('*.png')}
+            self._catalog_images = {}
+        key = ' '.join(''.join(c if c.isalnum() else ' ' for c in name.casefold()).split())
+        if key not in self._catalog_paths:
+            key = fallback
+        if key not in self._catalog_images:
+            self._catalog_images[key] = tk.PhotoImage(master=self, file=self._catalog_paths[key])
+        return self._catalog_images[key]
 
     def table(self, rows, cols, *, height=12, parent=None, **options):
         """Filter, sort, and horizontally scroll every management table.
@@ -1378,7 +1722,11 @@ class OnigiriDesktop(tk.Tk):
         Search is case-insensitive; numeric values sort numerically. Header clicks
         also sort. The controls and list remain usable at narrow window sizes.
         """
+        if self._warming_page and len(rows)>250:
+            raise PagePreparationDeferred()
         wrap=card(parent or self.body,12)
+        body=getattr(self,'body',None)
+        in_page=parent is None or (body is not None and str(parent).startswith(str(body)+'.'))
         wrap.pack(fill='x',pady=(0,14))
         original_cols=cols
         cols=[(key,title_label(title)) for key,title in cols]
@@ -1386,7 +1734,7 @@ class OnigiriDesktop(tk.Tk):
         if not keys:
             tk.Label(wrap,text='No records yet.',font=(FONT,11),bg=SURFACE,
                      fg=MUTED,justify='center',pady=20).pack(fill='x')
-            self.data_tree=None
+            if in_page:self.data_tree=None
             return None
         dataset=[dict(r) for r in rows]
         toolbar=tk.Frame(wrap,bg=SURFACE)
@@ -1427,7 +1775,7 @@ class OnigiriDesktop(tk.Tk):
         def search_input(parent):
             entry=ttk.Entry(parent,textvariable=query,justify='center',font='ShopDropdownFont',style='Search.TEntry')
             entry.accessible_name='Search'
-            if parent is not None:self.search_entry=entry
+            if in_page:self.search_entry=entry
             return entry
         input_group('Search',search_input)
         input_group('Search in',lambda p:SmoothCombobox(p,values=['All Columns']+[v for _,v in cols],
@@ -1464,6 +1812,16 @@ class OnigiriDesktop(tk.Tk):
         holder=tk.Frame(wrap,bg=SURFACE)
         holder.pack(fill='x')
         tree=ttk.Treeview(holder,columns=keys,show='headings',height=min(height,11),style='POS.Treeview')
+        photo_key=options.get('photo_key')
+        photo_fallback='ingredient' if photo_key=='ingredientName' else 'recipe'
+        photo_width=106 if photo_key else 0
+        if photo_key:
+            tree.configure(show=('tree','headings'),style='Catalog.POS.Treeview')
+            style=ttk.Style(tree)
+            style.configure('Catalog.POS.Treeview',rowheight=max(96,round(34*self.accessibility.options['text_size']/100)))
+            style.layout('Catalog.POS.Treeview.Item',[('Treeitem.image',{'sticky':''})])
+            tree.column('#0',width=photo_width,minwidth=photo_width,stretch=False,anchor='center')
+            tree.heading('#0',text='Image')
         preferred = preferred_table_widths(dataset, cols)
         for key,title in cols:
             tree.heading(key,text=title_label(title),anchor='center')
@@ -1473,8 +1831,8 @@ class OnigiriDesktop(tk.Tk):
         # This is shared by Accounting, Payroll, Orders, Users, Inventory,
         # Loyalty, and the other management tabs. Resize to match the window:
         # full-width headers on large screens, scrollable data on small ones.
-        tree.bind('<Configure>', lambda e: size_table_columns(tree, preferred, e.width))
-        tree.bind('<ButtonRelease-1>',lambda e:size_table_columns(tree,preferred,tree.winfo_width()),add='+')
+        tree.bind('<Configure>', lambda e: size_table_columns(tree, preferred, e.width-photo_width))
+        tree.bind('<ButtonRelease-1>',lambda e:size_table_columns(tree,preferred,tree.winfo_width()-photo_width),add='+')
         tree.tag_configure('hover',background=darken_color(SURFACE))
         table_hover(tree)
         vertical=AutoScrollbar(holder,command=tree.yview,orient='vertical')
@@ -1484,6 +1842,8 @@ class OnigiriDesktop(tk.Tk):
         vertical.grid(row=0,column=1,sticky='ns')
         horizontal.grid(row=1,column=0,sticky='ew')
         tree.grid(row=0,column=0,sticky='nsew')
+        if isinstance(tree.winfo_toplevel(), tk.Toplevel):
+            bind_view_wheel(tree, toolbar, vertical)
         title_to_key={title:key for key,title in original_cols}
         title_to_key.update({title:key for key,title in cols})
         tree.records={}
@@ -1493,7 +1853,7 @@ class OnigiriDesktop(tk.Tk):
             try:return (0,float(value))
             except (TypeError,ValueError):return (1,str(value).casefold())
         empty_label=tk.Label(wrap,bg=SURFACE,fg=MUTED,wraplength=700)
-        self.empty_label=empty_label
+        if in_page:self.empty_label=empty_label
         def redraw(*_):
             phrase=query.get().strip().casefold()
             filt=title_to_key.get(filter_var.get())
@@ -1507,8 +1867,13 @@ class OnigiriDesktop(tk.Tk):
             tree.delete(*tree.get_children())
             tree.records={}
             for row in data:
-                iid=tree.insert('','end',values=[format_table_value(k,row.get(k)) for k in keys])
+                iid=tree.insert('','end',values=[format_table_value(k,row.get(k)) for k in keys],
+                                image=self.catalog_photo(row[photo_key],fallback=photo_fallback) if photo_key else '')
                 tree.records[iid]=row
+            if options.get('fit_rows'):
+                visible_rows=max(1,min(len(data),height,11))
+                if int(tree.cget('height'))!=visible_rows:
+                    tree.configure(height=visible_rows)
             total_label.config(text=f'Showing {len(data)} of {len(dataset)} records')
             if not data:
                 selected=status.get()
@@ -1544,9 +1909,10 @@ class OnigiriDesktop(tk.Tk):
             else:self.details_dialog('Full record details', '\n'.join(f'{title}: {values[i]}' for i,(_,title) in enumerate(cols)))
         tree.bind('<Double-1>',show_detail)
         tree.bind('<Return>',show_detail)
-        self.data_tree=tree
-        self.table_controls={'query':query,'column':filter_var,'sort':sort_var,
-                             'direction':direction,'status':status}
+        if in_page:
+            self.data_tree=tree
+            self.table_controls={'query':query,'column':filter_var,'sort':sort_var,
+                                 'direction':direction,'status':status}
         tree.dataset=dataset;tree.redraw=redraw
         return tree
 
@@ -1565,10 +1931,11 @@ class OnigiriDesktop(tk.Tk):
         columns keep the card group balanced even when labels have different
         lengths; text wraps when the app is changed to a smaller window.
         """
-        column = len(parent.grid_slaves(row=0))
-        parent.columnconfigure(column, weight=1, uniform='summary_cards')
+        column = 2*len(parent.grid_slaves(row=0))
+        if column:parent.columnconfigure(column-1,minsize=SUMMARY_GAP)
+        parent.columnconfigure(column,weight=1,uniform='summary_cards')
         frame = card(parent)
-        frame.grid(row=0, column=column, sticky='nsew', padx=6)
+        frame.grid(row=0,column=column,sticky='nsew')
         # Wrapped labels must not resize the same columns used to choose their
         # wrap length; that feedback can keep Tk's geometry loop running forever.
         frame.configure(width=180, height=150)
@@ -1610,7 +1977,7 @@ class OnigiriDesktop(tk.Tk):
             except AccountNotFoundError:
                 balance = 'Not enrolled'
             self.display_card(row, 'Loyalty points', balance, '10 points per $1 CAD')
-            self.display_card(row, 'Available recipes', str(len(self.svc.recipes())), 'Explore the menu')
+            self.display_card(row, 'Available recipes', str(len(self.svc.recipes(available_only=True))), 'Explore the menu')
             self.display_card(row, 'My role', 'Customer', 'My profile is available')
         else:
             inv, orders, alerts = self.svc.inventory(),self.svc.customer_orders(),self.svc.alerts()
@@ -1621,9 +1988,9 @@ class OnigiriDesktop(tk.Tk):
             count=len(self.feedback.view_feedback(self.user['userID'],status='Submitted'))
             self.feedback_badge=action_button(self.body,f'\U0001f514 Feedback ({count} awaiting review)',
                 lambda:self.navigate('Feedback'),primary=False,small=True)
-            self.feedback_badge.pack(fill='x',padx=6,pady=(0,12))
+            self.feedback_badge.pack(fill='x',pady=(0,12))
         panel = card(self.body, 26)
-        panel.pack(fill='x',padx=6)
+        panel.pack(fill='x')
         tk.Label(panel, text='QUICK ACTIONS', bg=SURFACE, fg=MUTED,
                  font=(FONT, 10, 'bold'), anchor='center', justify='center').pack(fill='x', pady=(0,15))
         shortcuts = self.quick_actions()
@@ -1657,7 +2024,7 @@ class OnigiriDesktop(tk.Tk):
         rows = [{**r, 'stockStatus': 'LOW' if r['quantityOnHand'] < r['reorderLevel'] else 'OK'}
                 for r in self.svc.inventory()]
         self.table(rows,[('ingredientID','ID'),('ingredientName','Ingredient'),('unit','Unit'),
-                         ('quantityOnHand','On hand'),('reorderLevel','Reorder at'),('stockStatus','Stock status')])
+                         ('quantityOnHand','On hand'),('reorderLevel','Reorder at'),('stockStatus','Stock status')],photo_key='ingredientName')
 
     @requires_role('Owner', 'Employee')
     def new_ingredient(self):
@@ -1678,7 +2045,7 @@ class OnigiriDesktop(tk.Tk):
           'Leave the value blank for a quantity-only adjustment. No price is assumed.',focus='qty' if self.selected_id() else 'id')
         if a:
             def save():
-                self.svc.adjust_stock(a['id'],a['mode'],a['qty'],self.user['userID'],a['note'],
+                self.svc.updateQuantity(a['id'],a['mode'],a['qty'],self.user['userID'],a['note'],
                     accounting_amount=a['amount'] if a['amount'] else None)
             self.run_action(save,success='Stock adjusted. ' +
                 ('An Inventory Adjustment was posted to accounting.' if a['amount'] else
@@ -1689,23 +2056,36 @@ class OnigiriDesktop(tk.Tk):
         selected=self.selected_id() if self.current_page=='Inventory' else ''
         a=self.ask('Receive supplier delivery',[('id','Ingredient ID',selected,'text'),('qty','Quantity received','','text'),
            ('supplier','Supplier ID (optional)','','text'),('order','Purchase order ID (optional)','','text'),
-           ('amount','Invoice amount CAD (optional)','','text'),('reference','Invoice reference (optional)','','text')],
+           ('amount','Invoice amount CAD (optional)','','text'),('reference','Invoice reference (optional)','','text'),
+           ('invoice_date','Invoice date (YYYY-MM-DD, blank = today)','','text')],
            'Receive one ingredient per action. Enter only the invoice value for this receipt; do not repeat a full invoice on each line.',focus='qty' if selected else 'id')
         if a:
             self.run_action(lambda:self.svc.receive_delivery({_ident(a['id'], 'Ingredient ID'):a['qty']},self.user['userID'],
                   supplier_id=_ident(a['supplier'], 'Supplier ID') if a['supplier'] else None,
                   purchase_order_id=_ident(a['order'], 'Purchase order ID') if a['order'] else None,
                   purchase_amount=a['amount'] if a['amount'] else None,
-                  invoice_reference=a['reference']),success='Delivery recorded. ' +
+                  invoice_reference=a['reference'],invoice_date=a.get('invoice_date','')),success='Delivery recorded. ' +
                   ('A Purchase was posted to accounting.' if a['amount'] else
                    'No financial Purchase was posted because no invoice amount was provided.'))
 
     @requires_role('Owner', 'Employee')
     def page_recipes(self):
         actions=[] if self.user['role']=='Customer' else [('+ New recipe',self.new_recipe),
-            ('Add / update ingredient',self.recipe_ingredient),('Remove ingredient',self.remove_recipe_ingredient),('View ingredients',self.show_recipe_ingredients)]
+            ('Add / update ingredient',self.recipe_ingredient),('Remove ingredient',self.remove_recipe_ingredient),('View ingredients',self.show_recipe_ingredients),
+            ('Set menu availability',self.set_menu_availability)]
         self.section('Menu recipes','Current dishes and ingredient lists',actions)
-        self.table(self.svc.recipes(),[('recipeID','Recipe ID'),('name','Recipe'),('price','Price CAD')])
+        self.table(self.svc.recipes(),[('recipeID','Recipe ID'),('name','Recipe'),('price','Price CAD'),
+                                       ('isAvailable','Available')],photo_key='name',fit_rows=True)
+
+    @requires_role('Owner', 'Employee')
+    def set_menu_availability(self):
+        form = self.ask('Set menu availability', [
+            ('id','Recipe ID',self.selected_id(),'text'),
+            ('status','Status','Available','choice',('Available','Unavailable'))])
+        if form:
+            self.run_action(lambda: self.svc.set_menu_availability(
+                form['id'], form['status']=='Available', user_id=self.user['userID']),
+                success='Menu availability updated.')
 
     @requires_role('Owner', 'Employee')
     def new_recipe(self):
@@ -1736,29 +2116,62 @@ class OnigiriDesktop(tk.Tk):
 
     @requires_role('Owner', 'Employee')
     def page_orders(self):
-        self.section('Customer orders','Track pending and completed orders; order completion deducts inventory',[
-            ('+ New order',self.new_order),('Complete order',self.complete_order),
-            ('Cancel order',self.cancel_order),('Assign customer',self.assign_order_customer),
-            ('View order lines',self.show_order_lines)])
+        actions=[('+ New order',self.new_order),('Complete order',self.complete_order),
+                 ('Cancel order',self.cancel_order),('Assign customer',self.assign_order_customer),
+                 ('View order lines',self.show_order_lines)]
+        if self.user['role']=='Owner':
+            actions.append(('Delete order',self.delete_order))
+        self.section('Customer orders','Track pending and completed orders; order completion deducts inventory',actions)
         self.table(self.svc.customer_orders(),[('orderID','Order ID'),('orderDate','Date'),
-                     ('customerID','Customer ID'),('totalAmount','Total CAD'),('status','Status'),('recipesCount','Recipes')])
+                     ('customerID','Customer ID'),('totalAmount','Total CAD'),('status','Status'),('recipesCount','Recipes')],
+                   direction='Descending')
 
     @requires_role('Owner', 'Employee')
     def new_order(self):
-        recipes=self.svc.recipes()
+        recipes=self.svc.recipes(available_only=True)
         if not recipes:
             messagebox.showinfo('No recipes yet','Create a recipe and assign its ingredients first.',parent=self)
             return
         dialog=OrderComposer(self,recipes)
-        if dialog.result:
-            customer=self.ask('Customer (optional)',[('cid','Customer User ID (blank for walk-in)','','text')],
-                              'For points or rewards, choose an enrolled customer. You can also assign the customer later.')
-            if customer is None:return
-            def call():
-                cid=role_id(self.db_path,customer['cid'],'Customer') if customer['cid'] else None
-                ident=self.svc.create_customer_order(dialog.result,self.user['userID'],cid)
-                self.show_success(f'Order #{ident} was created as Pending.')
-            self.run_action(call)
+        if not dialog.result:return
+
+        def save_order():
+            walk_in='Walk-in (no customer)'
+            choices={walk_in:None}
+            for customer in self.loyalty.list_customers(self.user['userID']):
+                if customer['userStatus']!='Active':continue
+                loyalty=customer['loyaltyStatus']
+                if loyalty=='Active':
+                    loyalty=f"{customer['pointsBalance'] or 0:,} points"
+                label=(f"{customer['customerID']}: {customer['name']} "
+                       f"(User ID {customer['userID']}) - {loyalty}")
+                choices[label]=customer['customerID']
+            form=self.ask('Customer (optional)',[('cid','Customer',walk_in,'choice',tuple(choices))],
+                          'Choose by Customer ID or name. A pending order earns points and posts a Sale when checkout is completed.',
+                          confirm='Save pending order')
+            if form is None:return None
+            if form['cid'] not in choices:
+                raise InventoryError('Choose a customer from the list or select Walk-in.')
+            cid=choices[form['cid']]
+            return self.svc.create_customer_order(dialog.result,self.user['userID'],cid),cid
+
+        saved=self.run_action(save_order)
+        if saved is None:return
+        order_id,cid=saved
+        if self.current_page=='Orders':
+            tree=self.data_tree
+            for row,record in tree.records.items():
+                if record['orderID']==order_id:
+                    tree.selection_set(row)
+                    tree.focus(row)
+                    tree.see(row)
+                    break
+        notice=f'Order #{order_id} was created as Pending.'
+        if cid is not None and messagebox.askyesno(
+                'Order saved',f'{notice}\n\nComplete checkout now?',default=messagebox.NO,parent=self):
+            if self.run_action(lambda:self._checkout_order(order_id),refresh=False):
+                return
+        self.show_success(notice)
 
     @requires_role('Owner', 'Employee')
     def assign_order_customer(self):
@@ -1771,61 +2184,113 @@ class OnigiriDesktop(tk.Tk):
     @requires_role('Owner', 'Employee')
     def complete_order(self):
         a=self.ask('Complete pending order',[('id','Pending order ID',self.selected_id(),'text')],
-                   'Completion deducts ingredients and posts an internal ledger sale. No real payment is charged.',
+                   'Confirm payment received outside the app. Completion deducts stock and records the sale.',
                    confirm='Continue')
         if not a:return
-        def complete():
-            order_id=_ident(a['id'], 'Order ID')
-            order=self.svc.order_details(order_id)
-            if order['status'] != 'Pending':
-                raise InventoryError('Only a Pending order can be completed. No stock or points were changed.')
-            cid=order.get('customerID')
-            if cid:
-                status=self.loyalty.customer_status(cid)
-                apply_loyalty=False
-                if not status['accountActive']:
-                    messagebox.showinfo('Customer inactive', 'The Customer login is inactive. This order can be completed without loyalty.', parent=self)
-                elif status['loyaltyAccountID'] is None:
-                    if messagebox.askyesno('Enroll customer', 'This customer is not enrolled. Enroll now so this order earns points?', parent=self):
-                        self.loyalty.enroll_existing_customer(status['userID'],self.user['userID'])
-                        apply_loyalty=True
-                elif status['loyaltyStatus'] != 'Active':
-                    messagebox.showinfo('Loyalty suspended', 'An Owner must reactivate loyalty to earn or redeem points. This order can be completed without loyalty.', parent=self)
-                else:
+        self.run_action(lambda:self._checkout_order(_ident(a['id'], 'Order ID')),refresh=False)
+
+    def _checkout_order(self, order_id):
+        order=self.svc.order_details(order_id)
+        if order['status'] != 'Pending':
+            raise InventoryError('Only a Pending order can be completed. No stock or points were changed.')
+        cid=order.get('customerID')
+        if cid:
+            status=self.loyalty.customer_status(cid)
+            apply_loyalty=False
+            if not status['accountActive']:
+                messagebox.showinfo('Customer inactive', 'The Customer login is inactive. This order can be completed without loyalty.', parent=self)
+            elif status['loyaltyAccountID'] is None:
+                if messagebox.askyesno('Enroll customer', 'This customer is not enrolled. Enroll now so this order earns points?', parent=self):
+                    self.loyalty.enroll_existing_customer(status['userID'],self.user['userID'])
                     apply_loyalty=True
-                if apply_loyalty:
-                    self.loyalty.ensure_sample_rewards()
-                    details=self.loyalty.view_loyalty_details(cid)
-                    balance=details['account']['pointsBalance']
-                    eligible=[r for r in details['rewards'] if r.get('affordable') and r['discountAmount'] <= order['totalAmount']]
-                    hint=', '.join(f"{r['rewardID']}: {r['name']} ({r['pointsCost']} pts)" for r in eligible)
-                    loyalty_form=self.ask('Loyalty checkout',[
-                      ('reward','Reward ID (blank = earn points only)','','text')],
-                      f'Customer #{cid} has {balance:,} points. Available: {hint or "none"}. '
-                      'Loyalty, inventory and the ledger update together.',confirm='Review checkout')
+            elif status['loyaltyStatus'] != 'Active':
+                messagebox.showinfo('Loyalty suspended', 'An Owner must reactivate loyalty to earn or redeem points. This order can be completed without loyalty.', parent=self)
+            else:
+                apply_loyalty=True
+            if apply_loyalty:
+                self.loyalty.ensure_sample_rewards()
+                balance=self.loyalty.retrieve_customer_account(cid)['pointsBalance']
+                earn_only='Earn points only'
+                choices={earn_only:None}
+                for reward in self.loyalty.rewards():
+                    if reward['pointsCost']>balance:continue
+                    discount=money(reward['discountAmount'])
+                    label=(f"{reward['rewardID']}: {reward['name']} - "
+                           f"{reward['pointsCost']:,} pts")
+                    if reward['discountAmount']>order['totalAmount']:
+                        label+=f" (minimum order {discount})"
+                    else:
+                        label+=f" ({discount} off)"
+                    choices[label]=reward
+                help_text=(f"Customer #{cid} ({status['name']}) has {balance:,} points. "
+                           f"Order total: {money(order['totalAmount'])}. ")
+                help_text+=('Options with a minimum order require a larger cart.' if len(choices)>1
+                            else 'No rewards are affordable yet. You can still earn points.')
+                while True:
+                    loyalty_form=self.ask('Loyalty checkout',[('reward','Reward',earn_only,'choice',tuple(choices))],
+                                          help_text,confirm='Review checkout')
                     if loyalty_form is None:return
-                    reward=_ident(loyalty_form['reward'], 'Reward ID') if loyalty_form['reward'] else None
-                    if reward is not None and reward not in {r['rewardID'] for r in eligible}:
-                        raise ValueError('Choose an affordable reward applicable to this order, or leave it blank.')
-                    quote=self.loyalty.preview_purchase(cid,order_id,reward_id=reward)
-                    if not messagebox.askyesno('Confirm order',
-                       f'Complete order #{order_id}?\nOriginal: {money(quote.purchase_amount)}\n'
-                       f'Discount: {money(quote.discount_amount)}\nNet sale: {money(quote.final_amount)}\n'
-                       f'Points: {quote.previous_balance} - {quote.points_redeemed} + {quote.points_earned} = {quote.new_balance}',parent=self):return
-                    result=self.loyalty.complete_order_with_loyalty(self.user['userID'],cid,order_id,reward_id=reward)
-                    self.show_page(self.current_page)
-                    receipt=self.loyalty.generate_receipt(result['loyaltyTransactionID'])
-                    self.show_success('Order completed. Inventory, loyalty and the net Sale were saved.',
-                        details=lambda:self.details_dialog('Order receipt',receipt),detail_label='View Receipt')
-                    return
-            if messagebox.askyesno('Confirm order',
-                    f'Complete order #{order_id} and deduct inventory? Customer loyalty is not applied.',parent=self):
-                result=self.svc.complete_customer_order(order_id,self.user['userID'])
+                    if loyalty_form['reward'] not in choices:
+                        raise ValueError('Choose one of the listed rewards or Earn points only.')
+                    selected_reward=choices[loyalty_form['reward']]
+                    if not selected_reward or selected_reward['discountAmount']<=order['totalAmount']:
+                        break
+                    messagebox.showinfo('Minimum order for reward',
+                        f"This reward requires an order of at least {money(selected_reward['discountAmount'])}. "
+                        "Choose another reward or earn points only.",parent=self)
+                reward=selected_reward['rewardID'] if selected_reward else None
+                quote=self.loyalty.preview_purchase(cid,order_id,reward_id=reward)
+                if not messagebox.askyesno('Confirm order',
+                   f'Complete order #{order_id}?\nOriginal: {money(quote.purchase_amount)}\n'
+                   f'Discount: {money(quote.discount_amount)}\nNet sale: {money(quote.final_amount)}\n'
+                   f'Points: {quote.previous_balance} - {quote.points_redeemed} + {quote.points_earned} = {quote.new_balance}',parent=self):return
+                method = self.checkout_payment_method(quote.final_amount)
+                if method is None:return
+                result=self.loyalty.complete_order_with_loyalty(
+                    self.user['userID'],cid,order_id,reward_id=reward,payment_method=method,
+                    expected_amount=float(quote.final_amount))
                 self.show_page(self.current_page)
-                self.show_success('Inventory deducted. ' +
-                    ('Sale posted to accounting.' if result.get('accounting_transaction_id') else
-                     'No financial Sale was posted for this zero-value order.'))
-        self.run_action(complete,refresh=False)
+                receipt=self.loyalty.generate_receipt(result['loyaltyTransactionID'])
+                sale_message = ('Net Sale posted to accounting.' if result['accounting_transaction_id']
+                                else 'No financial Sale was posted for this zero-value order.')
+                self.show_success('Order completed. Inventory, payment and loyalty were saved. '+sale_message,
+                    details=lambda:self.details_dialog('Order receipt',receipt),detail_label='View Receipt')
+                return True
+        if messagebox.askyesno('Confirm order',
+                f'Complete order #{order_id} and deduct inventory? Customer loyalty is not applied.',parent=self):
+            method = self.checkout_payment_method(order['totalAmount'])
+            if method is None:return
+            result=self.svc.completeOrder(order_id,self.user['userID'],payment_method=method,
+                                          expected_amount=order['totalAmount'])
+            self.show_page(self.current_page)
+            self.show_success('Inventory deducted. ' +
+                ('Sale posted to accounting.' if result.get('accounting_transaction_id') else
+                 'No financial Sale was posted for this zero-value order.'))
+            return True
+    def checkout_payment_method(self, amount):
+        choices = (NO_PAYMENT_DUE,) if amount == 0 else PAYMENT_METHODS
+        form = self.ask('Confirm payment', [('method','Payment method',choices[0],'choice',choices)],
+                        f'Amount due: {money(amount)}. Record the payment received outside the app.',
+                        confirm='Complete order')
+        return form['method'] if form else None
+
+    @requires_role('Owner')
+    def delete_order(self):
+        form=self.ask('Delete order',[('id','Order ID',self.selected_id(),'text')],
+                      'Remove an order from the Orders list and forecasts. Stock, payments, loyalty and accounting history are retained.',
+                      confirm='Review order')
+        if not form:return
+
+        def delete():
+            order=self.svc.order_details(form['id'])
+            order_id=order['orderID']
+            if messagebox.askyesno('Delete order',
+                f"Delete order #{order_id} ({order['status']}, {money(order['totalAmount'])}) from Orders and forecasts?",
+                parent=self):
+                self.svc.delete_customer_order(order_id,self.user['userID'])
+                self.show_page('Orders')
+                self.show_success(f'Order #{order_id} removed from Orders and forecasts.')
+        self.run_action(delete,refresh=False)
 
     @requires_role('Owner', 'Employee')
     def cancel_order(self):
@@ -1878,20 +2343,32 @@ class OnigiriDesktop(tk.Tk):
 
     @requires_role('Owner', 'Employee')
     def page_purchases(self):
-        self.section('Purchase orders','Supplier purchase orders and outstanding quantities',[
-            ('+ Create purchase order',self.create_purchase),('Receive delivery',self.receive_purchase),('View order items',self.show_purchase_lines)])
+        actions = [('+ Create purchase order',self.create_purchase),('Receive delivery',self.receive_purchase),
+                   ('View order items',self.show_purchase_lines)]
+        if self.user['role']=='Owner':
+            actions.append(('Approve purchase order',self.approve_purchase))
+        self.section('Purchase orders','Supplier purchase orders and outstanding quantities',actions)
         self.table(self.svc.purchase_orders(),[('inventoryOrderID','PO ID'),('status','Status'),
-                     ('orderDate','Created'),('itemsCount','Items'),('notes','Notes')])
+                     ('orderDate','Created'),('itemsCount','Items'),('notes','Notes')], direction='Descending')
 
-    def select_purchase(self,*,open_only=False):
+    def select_purchase(self,*,open_only=False,pending_only=False):
         rows=self.svc.purchase_orders()
         if open_only:rows=[r for r in rows if r['status'] in ('Confirmed','Partially Received')]
+        if pending_only:rows=[r for r in rows if r['status']=='Pending Approval']
         if not rows:
-            messagebox.showinfo('No purchase orders','No open purchase orders to receive.' if open_only else 'Create a purchase order first.',parent=self);return None
+            notice = 'No purchase orders awaiting approval.' if pending_only else (
+                'No open purchase orders to receive.' if open_only else 'Create a purchase order first.')
+            messagebox.showinfo('No purchase orders',notice,parent=self)
+            return None
         choices=[f"{r['inventoryOrderID']}: {r['status']} | {r['notes']}" for r in rows]
         selected=next((v for v in choices if v.split(':')[0]==self.selected_id()),choices[0])
         a=self.ask('Select purchase order',[('order','Purchase order',selected,'choice',choices)],confirm='Open')
         return int(a['order'].split(':')[0]) if a else None
+
+    @requires_role('Owner')
+    def approve_purchase(self):
+        pid = self.select_purchase(pending_only=True)
+        if pid is not None:self.open_record('Purchase orders', pid)
 
     @requires_role('Owner','Employee')
     def show_purchase_lines(self):
@@ -1899,20 +2376,22 @@ class OnigiriDesktop(tk.Tk):
         if pid is not None:self.open_record('Purchase orders',pid)
 
     @requires_role('Owner','Employee')
-    def receive_purchase(self):
-        pid=self.select_purchase(open_only=True)
+    def receive_purchase(self,pid=None):
+        if pid is None:pid=self.select_purchase(open_only=True)
         if pid is None:return
         summary,lines,_=DetailService(self.db_path).purchase(pid)
         if not messagebox.askyesno('Receive purchase order',f'Receive items for PO #{pid} from {summary["supplier"]}?',parent=self):return
         fields=[(str(r['ingredientID']),f"{r['ingredientName']} | Outstanding {r['remaining']:g} {r['unit']}",'0','text') for r in lines if r['remaining']>0]
-        fields += [('amount','Invoice amount CAD (optional)','','text'),('reference','Invoice reference (optional)','','text')]
+        fields += [('amount','Invoice amount CAD (optional)','','text'),('reference','Invoice reference (optional)','','text'),
+                   ('invoice_date','Invoice date (YYYY-MM-DD, blank = today)','','text')]
         a=self.ask('Record partial or full delivery',fields,'Enter received quantities; leave zero for items not delivered. One invoice covers this receipt.')
         if not a:return
         def receive():
             quantities={r['ingredientID']:a[str(r['ingredientID'])] for r in lines
                 if str(r['ingredientID']) in a and float(a[str(r['ingredientID'])])!=0}
             self.svc.receive_delivery(quantities,self.user['userID'],supplier_id=summary.get('supplierID'),
-                purchase_order_id=pid,purchase_amount=a['amount'] or None,invoice_reference=a['reference'])
+                purchase_order_id=pid,purchase_amount=a['amount'] or None,invoice_reference=a['reference'],
+                invoice_date=a.get('invoice_date',''))
         self.run_action(receive,success='Delivery recorded. '+('Purchase posted to accounting.' if a['amount'] else 'No financial Purchase posted: no invoice amount was supplied.'))
 
     @requires_role('Owner','Employee')
@@ -1925,7 +2404,7 @@ class OnigiriDesktop(tk.Tk):
         if a is None:return
         sid=int(a['supplier'].split(':')[0]) if a['supplier']!='Not assigned' else None
         if sid is not None:
-            inventory=DetailService(self.db_path).supplier(sid)[2]
+            inventory=DetailService(self.db_path).getDetails(sid)[2]
             if not inventory:
                 messagebox.showinfo('Supplier catalogue empty','Set supplied ingredients under Suppliers before ordering from this supplier.',parent=self)
                 return
@@ -1949,7 +2428,10 @@ class OnigiriDesktop(tk.Tk):
         if not items:return
         if not messagebox.askyesno('Confirm purchase order',f'Create a purchase order with {len(items)} ingredients?',parent=self):return
         sid=int(a['supplier'].split(':')[0]) if a['supplier']!='Not assigned' else None
-        self.run_action(lambda:self.svc.create_purchase_order(items,a['notes'],supplier_id=sid,unit_costs=costs),success='Purchase order created; inventory is unchanged until delivery.')
+        notice = ('Purchase order confirmed.' if self.user['role']=='Owner'
+                  else 'Purchase order submitted for owner approval.')
+        self.run_action(lambda:self.svc.create_purchase_order(
+            items,a['notes'],user_id=self.user['userID'],supplier_id=sid,unit_costs=costs),success=notice)
 
     @requires_role('Owner','Employee')
     def supplier_catalogue(self):
@@ -1975,19 +2457,30 @@ class OnigiriDesktop(tk.Tk):
         elif kind=='Purchase orders':
             summary,lines,invoices=detail.purchase(ident);tabs=[('Ingredients ordered',lines),('Recorded invoices',invoices)]
         elif kind=='Suppliers':
-            summary,orders,ingredients=detail.supplier(ident)
+            summary,orders,ingredients=detail.getDetails(ident)
             tabs=[('Open purchase orders',[r for r in orders if r['status']!='Received']),
                   ('Closed purchase orders',[r for r in orders if r['status']=='Received']),('Supplied ingredients',ingredients)]
         else:
             summary=next(r for r in self.loyalty.rewards(active_only=False) if r['rewardID']==ident)
             eligible=detail.eligible_customers(ident);summary['eligibleCustomers']=len(eligible)
             tabs=[('Eligible customers',eligible)]
-        previous_tree=getattr(self,'data_tree',None);previous_controls=getattr(self,'table_controls',None)
         win=tk.Toplevel(self);win.withdraw();win.title(f'{kind} #{ident}');win.configure(bg=LIGHT)
         center_popup(win,self,*popup_dimensions(self,1000,700))
         footer=tk.Frame(win,bg=LIGHT,height=58)
         footer.pack(side='bottom',fill='x');footer.pack_propagate(False)
-        action_button(footer,'Close',win.destroy,primary=False).pack(fill='both',expand=True,padx=12,pady=8)
+        if kind=='Purchase orders' and summary['status']=='Pending Approval' and self.user['role']=='Owner':
+            def approve():
+                if messagebox.askyesno('Approve purchase order',f'Approve purchase order #{ident} for receiving?',parent=win):
+                    win.destroy()
+                    self.run_action(lambda: self.svc.approveInventoryOrder(ident,self.user['userID']),
+                                    success='Purchase order approved.')
+            action_button(footer,'Approve purchase order',approve).pack(side='left',fill='both',expand=True,padx=12,pady=8)
+        if kind=='Purchase orders' and summary['status'] in ('Confirmed','Partially Received'):
+            def receive():
+                win.destroy()
+                self.receive_purchase(ident)
+            action_button(footer,'Receive delivery',receive).pack(side='left',fill='both',expand=True,padx=12,pady=8)
+        action_button(footer,'Close',win.destroy,primary=False).pack(side='right',fill='both',expand=True,padx=12,pady=8)
         notebook=ttk.Notebook(win);notebook.pack(fill='both',expand=True,padx=12,pady=12)
         summary_tab=RoundedFrame(notebook,bg=SURFACE);notebook.add(summary_tab,text='Details')
         content='\n'.join(f'{title_label(k)}: {format_table_value(k,v) if v is not None else "Not recorded"}' for k,v in summary.items())
@@ -2004,7 +2497,6 @@ class OnigiriDesktop(tk.Tk):
             tree=self.table(rows,[(k,k) for k in rows[0]] if rows else [],parent=frame)
             if kind=='Suppliers' and 'purchase orders' in title and tree:
                 tree.bind('<Double-1>',lambda e,t=tree:self.open_record('Purchase orders',t.item(t.selection()[0],'values')[0]) if t.selection() else None)
-        self.data_tree=previous_tree;self.table_controls=previous_controls
         present_popup(win,self)
         return win
 
@@ -2056,6 +2548,7 @@ class OnigiriDesktop(tk.Tk):
         scroll.config(command=display.yview)
         scroll.pack(side='right',fill='y')
         display.pack(side='left',fill='both',expand=True)
+        bind_view_wheel(display, scroll)
         display.insert('1.0',text)
         display.config(state='disabled')
         present_popup(win,parent)
@@ -2084,7 +2577,9 @@ class OnigiriDesktop(tk.Tk):
         bar.pack(fill='x',padx=20,pady=(0,10))
         tk.Label(bar,text='Search records',fg=MUTED,bg=LIGHT).pack(fill='x')
         query=tk.StringVar()
-        ttk.Entry(bar,textvariable=query,justify='center',font='ShopDropdownFont',style='Search.TEntry').pack(fill='x')
+        entry=ttk.Entry(bar,textvariable=query,justify='center',font='ShopDropdownFont',style='Search.TEntry')
+        entry.accessible_name='Search'
+        entry.pack(fill='x')
         area=tk.Frame(win,bg=LIGHT)
         area.pack(fill='both',expand=True,padx=20,pady=(0,15))
         tree=ttk.Treeview(area,columns=keys,show='headings',style='POS.Treeview')
@@ -2104,6 +2599,7 @@ class OnigiriDesktop(tk.Tk):
         vs.grid(row=0,column=1,sticky='ns')
         hs.grid(row=1,column=0,sticky='ew')
         tree.grid(row=0,column=0,sticky='nsew')
+        bind_view_wheel(tree, bar, vs)
         def update(*_):
             text=query.get().strip().casefold()
             tree.delete(*tree.get_children())
@@ -2122,7 +2618,7 @@ class OnigiriDesktop(tk.Tk):
         present_popup(win,self)
 
     def page_profile(self):
-        p=self.profile.view_profile(self.user['userID'])
+        p=self.profile.viewProfile(self.user['userID'])
         self.section('My profile','Update your own personal details; username and role remain protected',[
             ('Edit profile',lambda:self.edit_profile(p))])
         pane=card(self.body,30)
@@ -2154,7 +2650,7 @@ class OnigiriDesktop(tk.Tk):
         if not messagebox.askyesno('Confirm profile update','Save these profile changes?',parent=self):
             return
         def save():
-            updated=self.profile.update_profile(self.user['userID'],a,expected_version=p.version)
+            updated=self.profile.updateProfile(self.user['userID'],a,expected_version=p.version)
             self.user['name']=updated.name
         self.run_action(save,success='Your profile was updated.')
 
@@ -2166,8 +2662,11 @@ class OnigiriDesktop(tk.Tk):
              ('Change role',self.change_user_role),('View user',self.view_user_admin),
              ('Delete unused account',self.delete_user_admin)])
         self.table(self.users.list_accounts(self.user['userID']),[('userID','User ID'),
-                     ('employeeID','Employee ID'),('name','Name'),('username','Username'),
-                     ('role','Role'),('status','Status')])
+                     ('customerID','Customer ID'),('employeeID','Employee ID'),('ownerID','Owner ID'),
+                     ('name','Name'),('username','Username'),('role','Role'),('status','Status'),
+                     ('loyaltyStatus','Loyalty status'),('pointsBalance','Points balance'),
+                     ('email','Email'),('phoneNumber','Phone'),('dateOfBirth','Date of birth'),
+                     ('profileID','Profile ID')])
 
     @requires_role('Owner')
     def create_user_admin(self):
@@ -2288,6 +2787,7 @@ class OnigiriDesktop(tk.Tk):
             'Add sample data across all modules? Existing records are retained and backed up. Close other sessions first.',parent=self):return
         if not self._verify_owner():return
         def load():
+            self._close_page_reader()
             result=load_complete_demo(self.svc,self.user['userID'])
             self.show_success('Already loaded; no duplicates added.' if result['already_loaded'] else
                 'Complete fictional data loaded. Safety backup: '+result['backup'])
@@ -2300,6 +2800,7 @@ class OnigiriDesktop(tk.Tk):
         if not a or a['confirm']!='RESET':return
         if not self._verify_owner():return
         def reset():
+            self._close_page_reader()
             backup=reset_database(self.svc,self.user['userID'],with_demo=False,preserve_accounts=not factory)
             self._reload_after_replace()
             self.show_success(f'Reset complete. Safety backup: {backup}\nSign in again or set up the first Owner.')
@@ -2318,6 +2819,7 @@ class OnigiriDesktop(tk.Tk):
         if not self._verify_owner():return
         def restore():
             selected=next(p for p in backups if p.name==a['backup'])
+            self._close_page_reader()
             backup=restore_database(self.svc,self.user['userID'],selected)
             self._reload_after_replace()
             self.show_success(f'Restore complete. Current data was backed up to {backup}. Sign in using the restored accounts.')
@@ -2380,7 +2882,6 @@ class OnigiriDesktop(tk.Tk):
         if path is not None:self.show_success(f'Backup stored at:\n{path}')
 
     def page_loyalty(self):
-        self.loyalty.ensure_sample_rewards()
         self.section('Loyalty rewards','Earn 10 points per $1 CAD · Redeem $5 off for 1,000 points')
         if self.user['role']=='Customer':
             self.customer_loyalty()
@@ -2419,7 +2920,7 @@ class OnigiriDesktop(tk.Tk):
                  ('Record purchase points / reward',self.record_loyalty),('Register walk-in',self.register_walkin)]
         if self.user['role']=='Owner':
             actions += [('+ Create reward',self.create_reward),('Activate / deactivate reward',self.toggle_reward),
-                        ('Suspend loyalty account',self.suspend_loyalty)]
+                        ('Suspend loyalty account',self.suspend_loyalty),('Loyalty report',self.loyalty_report)]
             actions[0],actions[6]=actions[6],actions[0]
         self.section('Loyalty account actions',
                      'View, register or update customers using the options below.',actions)
@@ -2434,7 +2935,7 @@ class OnigiriDesktop(tk.Tk):
                 'Provide an email or phone. Login credentials will be displayed once after creation.')
         if a:
             def register():
-                result=self.loyalty.register_customer(self.user['userID'],a['name'],
+                result=self.loyalty.register(self.user['userID'],a['name'],
                     email=a['email'] or None,phone_number=a['phone'] or None,
                     username=a['username'] or None,password=a['password'] or None)
                 credentials=(
@@ -2489,7 +2990,7 @@ class OnigiriDesktop(tk.Tk):
         a=self.ask('Process completed order loyalty',[('cid','Customer User ID','','text'),
                   ('order','COMPLETED order ID','','text'),('reward','Reward ID (optional)','','text'),
                   ('eligible','Eligible CAD amount (blank = order amount)','','text')],
-                  'Requires a completed order. Review the points and discount before confirming. No payment is charged.',confirm='Preview')
+                  'Requires a completed order. Apply reward discounts at checkout before recording payment.',confirm='Preview')
         if a:
             def quote():
                 cid,oid=role_id(self.db_path,a['cid'],'Customer'),int(a['order'])
@@ -2505,12 +3006,33 @@ class OnigiriDesktop(tk.Tk):
                 if reward is None:
                     t=self.loyalty.process_eligible_purchase(self.user['userID'],cid,oid,eligible_amount=amount)
                 else:
-                    t=self.loyalty.redeem_reward(self.user['userID'],cid,oid,reward,eligible_amount=amount)
+                    t=self.loyalty.processRedemption(self.user['userID'],cid,oid,reward,eligible_amount=amount)
                 self.show_page(self.current_page)
                 receipt=self.loyalty.generate_receipt(t['loyaltyTransactionID'])
                 self.show_success('Loyalty points and the net Sale were saved.',
                     details=lambda:self.details_dialog('Loyalty receipt',receipt),detail_label='View Receipt')
             self.run_action(quote,refresh=False)
+
+    @requires_role('Owner')
+    def loyalty_report(self):
+        end = date.today()
+        form = self.ask('Loyalty report', [
+            ('start','Start date (YYYY-MM-DD)',end.replace(day=1).isoformat(),'text'),
+            ('end','End date (YYYY-MM-DD)',end.isoformat(),'text')],confirm='View summary')
+        if not form:return
+        report = self.run_action(lambda: self.loyalty.viewLoyaltyReports(
+            self.user['userID'],form['start'],form['end']),refresh=False)
+        if report is None:return
+        lines = [f"{form['start']} to {form['end']}",
+                 f"Customers with activity: {report['activeCustomers']:,}",
+                 f"Points earned: {report['pointsEarned']:,}",
+                 f"Points redeemed: {report['pointsRedeemed']:,}",
+                 f"Discounts applied: {money(report['discounts'])}", '',
+                 'Redemptions by reward']
+        lines.extend(f"{row['name']} (#{row['rewardID']}): {row['redemptions']:,}"
+                     for row in report['rewards'])
+        if not report['rewards']:lines.append('No redemptions in this period.')
+        self.details_dialog('Loyalty report','\n'.join(lines))
 
     @requires_role('Owner')
     def create_reward(self):
@@ -2527,7 +3049,6 @@ class OnigiriDesktop(tk.Tk):
 
     @requires_role('Owner')
     def page_accounting(self):
-        self.accounting.sync_completed_orders()
         summary=self.accounting.calculateSummary().displaySummary()
         self.section('Accounting ledger','Internal bookkeeping — not a bank/payment gateway',[
             ('+ New entry',self.accounting_add),('Edit selected',self.accounting_edit),
@@ -2595,13 +3116,13 @@ class OnigiriDesktop(tk.Tk):
         center_popup(win,self,*popup_dimensions(self,1100,720))
         tk.Label(win,text=title,bg=LIGHT,fg=INK,font=(FONT,16,'bold')).pack(fill='x',pady=12)
         self._mount_notice(win,mode='popup',local=True)
-        old_tree=getattr(self,'data_tree',None);old_controls=getattr(self,'table_controls',None)
         tree=self.table(rows,[(k,k) for k in rows[0]] if rows else [],parent=win)
-        self.data_tree=old_tree;self.table_controls=old_controls
         identity=tk.StringVar()
         if allow_id:
             tk.Label(win,text='Select a row above or enter its Order ID below',bg=LIGHT,fg=MUTED).pack(fill='x')
-            ttk.Entry(win,textvariable=identity,justify='center',font='ShopDropdownFont',style='Search.TEntry').pack(fill='x',padx=20)
+            entry=ttk.Entry(win,textvariable=identity,justify='center',font='ShopDropdownFont',style='Search.TEntry')
+            entry.pack(fill='x',padx=20)
+            if tree:bind_view_wheel(tree, entry)
         def perform():
             if not self._authorize(('Owner',)):return
             raw=identity.get().strip()
@@ -2748,7 +3269,7 @@ class OnigiriDesktop(tk.Tk):
     def payroll_approve(self):
         pid=self._payroll_id('Approve payroll',draft=True)
         if pid is not None and messagebox.askyesno('Approve payroll','Approve these calculated amounts?',parent=self):
-            self.run_action(lambda:self.payroll.approve(self.user['userID'],pid),success='Payroll approved.')
+            self.run_action(lambda:self.payroll.approvePayroll(self.user['userID'],pid),success='Payroll approved.')
 
     @requires_role('Owner')
     def payroll_pay(self):
@@ -2785,13 +3306,13 @@ class OnigiriDesktop(tk.Tk):
         a=self.ask('Submit feedback',[('rating','Rating (1-5; optional)','','text'),
                     ('text','Your feedback','','text')],
                     'Feedback is stored for employee and owner review.')
-        if a:self.run_action(lambda:self.feedback.submit_feedback(self.user['userID'],a['text'],
+        if a:self.run_action(lambda:self.feedback.submitFeedback(self.user['userID'],a['text'],
                  int(a['rating']) if a['rating'] else None),success='Thank you! Feedback submitted.')
 
     @requires_role('Owner', 'Employee')
     def feedback_review(self):
         a=self.ask('Mark feedback reviewed',[('id','Feedback ID',self.selected_id(),'text')],confirm='Review')
-        if a:self.run_action(lambda:self.feedback.review_feedback(self.user['userID'],int(a['id'])),
+        if a:self.run_action(lambda:self.feedback.reviewFeedback(self.user['userID'],int(a['id'])),
                              success='Feedback marked reviewed.')
 
     @requires_role('Owner', 'Employee')
@@ -2853,8 +3374,8 @@ class OnigiriDesktop(tk.Tk):
         else:self.trend_show(self.trend_kind)
 
     def _trend_range(self):
-        self._trend_start=self.trend_start.get().strip() if hasattr(self,'trend_start') else ''
-        self._trend_end=self.trend_end.get().strip() if hasattr(self,'trend_end') else ''
+        self._trend_start=self.trend_start.get().strip() if self.trend_start is not None else ''
+        self._trend_end=self.trend_end.get().strip() if self.trend_end is not None else ''
         return self._trend_start,self._trend_end
 
     @requires_role('Owner', 'Employee')
@@ -2866,17 +3387,17 @@ class OnigiriDesktop(tk.Tk):
                 messagebox.showinfo('More history needed',
                     'At least three distinct dates of completed-order history are required for this forecast.',parent=self)
                 predictor=TrendPrediction(source);predictor.generate_prediction(history)
-                self.show_trend_chart(history,predictor,title='Recorded history',ylabel='Value')
+                self.display_graph(history,predictor,title='Recorded history',ylabel='Value')
                 return
             prediction=TrendPrediction(source)
             estimate=prediction.generate_prediction(history)
             trend=prediction.generate_trend(history)
-            self.show_trend_chart(history,prediction,
+            self.display_graph(history,prediction,
                 title='Net Order Revenue' if kind=='Financial' else 'Completed Orders',
                 ylabel='Revenue (CAD)' if kind=='Financial' else 'Number of orders')
         self.run_action(compute,refresh=False)
 
-    def show_trend_chart(self,history,prediction,*,title,ylabel,summary=''):
+    def display_graph(self,history,prediction,*,title,ylabel,summary=''):
         """Embed optional Matplotlib output and its source records in the page."""
         if not hasattr(self,'body'):self.show_page('Trends')
         if not getattr(self,'trend_results',None) or not self.trend_results.winfo_exists():
@@ -2951,23 +3472,27 @@ class OnigiriDesktop(tk.Tk):
                 messagebox.showinfo('More consumption history needed',
                     'At least three distinct dates of completed-order ingredient consumption are required.',parent=self)
                 predictor=TrendPrediction(source);predictor.generate_prediction(history)
-                self.show_trend_chart(history,predictor,title='Recorded history',ylabel='Value')
+                self.display_graph(history,predictor,title='Recorded history',ylabel='Value')
                 return
             predictor=TrendPrediction(source)
             result=predictor.generate_prediction(history)
             trend=predictor.generate_trend(history)
             stock=float(item['quantityOnHand'] or 0)
             reorder=float(item['reorderLevel'] or 0)
-            coverage=f'{stock/result:.1f} days (assuming daily use)' if result>0 else 'Unavailable for a zero-use forecast'
-            recommendation=('Consider replenishment: estimated use exceeds current stock.' if stock<result*7 else
+            rate,days=ingredient_calendar_rate(history)
+            week=rate*7
+            coverage=f'{stock/rate:.1f} days at recorded pace' if rate>0 else 'Unavailable for a zero-use forecast'
+            recommendation=('Consider replenishment: estimated use exceeds current stock.' if stock<week else
                 'Current stock is at or below its reorder level.' if stock<=reorder else
                 'Stock appears sufficient for seven days at this estimated rate.')
             summary=(f"{item['ingredientName']}\nCurrent stock: {stock:,.2f} {unit}\nReorder level: {reorder:,.2f} {unit}\n"
                 f"Average per recorded date: {mean(v['value'] for v in history):,.2f} {unit}\n"
-                f'Next recorded-day estimate: {result:,.2f} {unit}\n7-day estimate: {result*7:,.2f} {unit}\n'
+                f'Next recorded-day estimate (last three): {result:,.2f} {unit}\n'
+                f'Recorded use averaged over {days} calendar days: {rate:,.2f} {unit}/day\n'
+                f'7-day estimate at recorded pace: {week:,.2f} {unit}\n'
                 f'Stock coverage: {coverage}\nTrend: {trend}\n{recommendation}\n'
-                'Forecast uses the last three recorded dates; seven-day estimates assume daily use.')
-            self.show_trend_chart(history,predictor,title=f"{item['ingredientName']} Consumption",ylabel=f'{unit} consumed',summary=summary)
+                f"Rate sample: {history[-3]['date']} to {history[-1]['date']}. Current demand may differ.")
+            self.display_graph(history,predictor,title=f"{item['ingredientName']} Consumption",ylabel=f'{unit} consumed',summary=summary)
         self.run_action(compute,refresh=False)
 
 def main():

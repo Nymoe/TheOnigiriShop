@@ -115,7 +115,7 @@ class Feedback:
         with closing(connect(service.db_path)) as db:
             if _customer_id(db, actor_user_id) != self.customerID:
                 raise FeedbackError('This feedback belongs to a different Customer account.')
-        return service.submit_feedback(actor_user_id, self.feedbackText, self.rating)
+        return service.submitFeedback(actor_user_id, self.feedbackText, self.rating)
 
 
 class FeedbackService:
@@ -135,8 +135,8 @@ class FeedbackService:
             customerUsername=row['customerUsername'] if 'customerUsername' in row.keys() else None,
         )
 
-    def submit_feedback(self, actor_user_id: int, feedback_text: str,
-                        rating: int | None = None) -> Feedback:
+    def submitFeedback(self, actor_user_id: int, feedback_text: str,
+                       rating: int | None = None) -> Feedback:
         """Validate then save atomically; only a signed-in Customer can submit."""
         actor_user_id = _actor_id(actor_user_id)
         text = _text(feedback_text)
@@ -190,7 +190,7 @@ class FeedbackService:
             sql += ' ORDER BY f.feedbackID DESC'
             return [self._row(row) for row in db.execute(sql, params)]
 
-    def review_feedback(self, actor_user_id: int, feedback_id: int) -> Feedback:
+    def reviewFeedback(self, actor_user_id: int, feedback_id: int) -> Feedback:
         """Mark a stored record Reviewed after staff selects it for review."""
         return self.update_status(actor_user_id, feedback_id, 'Reviewed')
 
@@ -209,23 +209,16 @@ class FeedbackService:
             return self._row(db.execute('SELECT * FROM Feedback WHERE feedbackID=?',
                                         (feedback_id,)).fetchone())
 
-    # Compatibility aliases for callers using camelCase method names.
-    def submitFeedback(self, actor_user_id: int, feedback_text: str,
-                       rating: int | None = None) -> Feedback:
-        return self.submit_feedback(actor_user_id, feedback_text, rating)
-
+    # Compatibility methods for feedback storage and retrieval.
     def viewSubmittedFeedback(self, actor_user_id: int) -> list[Feedback]:
         return self.view_submitted_feedback(actor_user_id)
 
     def viewFeedback(self, actor_user_id: int, feedback_id: int | None = None) -> list[Feedback]:
         return self.view_feedback(actor_user_id, feedback_id)
 
-    def reviewFeedback(self, actor_user_id: int, feedback_id: int) -> Feedback:
-        return self.review_feedback(actor_user_id, feedback_id)
-
     def storeFeedback(self, actor_user_id: int, feedback_text: str,
                       rating: int | None = None) -> Feedback:
-        return self.submit_feedback(actor_user_id, feedback_text, rating)
+        return self.submitFeedback(actor_user_id, feedback_text, rating)
 
     def getFeedback(self, actor_user_id: int, feedback_id: int) -> Feedback:
         rows = self.view_feedback(actor_user_id, feedback_id)
